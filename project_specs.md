@@ -1,11 +1,12 @@
 # Project Specifications
 
-> **STATUS: FULLY BUILT AND DEPLOYED (2026-07-28)**
-> Signal Monitor: Railway (online, cron active Mon/Wed/Thu 5AM EST)
+> **STATUS: FULLY BUILT AND DEPLOYED (2026-11-05; HubSpot Enrollment Gate + IPO/SEC EDGAR + Competitive Arena)**
+> Signal Monitor: Railway (online, pipeline cron active Mon/Wed/Thu 6:40 AM EST `40 6 * * 1,3,4`, 90-min timeout guard)
+> HubSpot Batch Push: Railway (active Tue/Wed/Thu 8:00 AM EST `0 8 * * 2,3,4`, 20 records/batch)
 > Express API: Railway — https://starfish-signal-monitoring-system-production.up.railway.app
 > React Dashboard: Vercel — https://starfish-signal-monitoring-system.vercel.app
-> All phases (1–15) complete. System is live in production.
-> For current architecture and feature details, see memory files in Claude project memory.
+> All phases (1–15) complete. System is live in production with 8 signal types (IPO added), multi-touch sequence engine, and HubSpot Enrollment Gate.
+> Enrollment Gate: HS_GATE_MODE=log. 257 contacts pre-stamped ready (Oct 22–Nov 5). Pre-Oct-22 contacts stamped legacy (4,700+).
 
 This document defines what we are building, as required by Step 1 of `instructions.md`.
 
@@ -20,20 +21,20 @@ This document defines what we are building, as required by Step 1 of `instructio
 ---
 ## 1. Inputs
 
-**What the user can send as input:** NONE. This system runs fully automatically with zero user interaction during the pilot phase. No Telegram commands, no web interface, no manual triggers.
+**What the user can send as input:** Automated pipeline execution runs with zero user intervention. Manual inputs, contact creation, and HubSpot push overrides are performed via the React Dashboard.
 
-### Automatic Data Sources (5 APIs)
+### Automatic Data Sources (6 APIs)
 
-The system fetches data from five external APIs every morning at 5:00 AM EST on a cron schedule.
+The system fetches data from six external APIs in parallel on a Mon/Wed/Thu cron schedule at 6:40 AM EST (`40 6 * * 1,3,4`).
 
 | Source | Role | Reliability |
 |--------|------|-------------|
-| PDL | Primary job change source | High — accurate start dates via SQL filter |
-| Apollo | Secondary job change + company enrichment | Medium — PDL date verification mandatory |
-| MediaStack | News/press monitor | Medium — requires company name extraction |
-| PredictLeads | M&A + Rebrand event tracker | High — paginated (up to 450 events), ML fix confirmed |
-| NewsAPI | Reliable M&A + funding round source | High — legal language queries on wire service whitelist |
-| AudienceLab | Website Visitor + Brand Strategy Intent | High — pre-filtered segments, cursor-based pagination (capped at 300 Pixel and 200 Leads/run). Cursors saved to persistent volume. |
+| PDL | Primary job change source | High — accurate start dates via SQL filter; persistent scroll token cursor (`pdl_cursor.json`) |
+| Apollo | Secondary job change + company enrichment | Medium — PDL date verification mandatory; organization enrichment cache |
+| MediaStack | News/press monitor | Medium — 90-day lookback window for rebrands; company name extraction |
+| PredictLeads | M&A + Rebrand event tracker | High — single paginated feed up to 5 pages (150 events max), ML fix confirmed |
+| NewsAPI | Reliable M&A + funding round + PR wire source | High — 6 targeted legal language queries against PR wire whitelist |
+| AudienceLab | Website Visitor + Brand Strategy Intent | High — pre-filtered segments, cursor pagination (300 Pixel, 200 Leads/run). Cursors committed post-Airtable save |
 
 ---
 
@@ -69,6 +70,11 @@ AND location_country = 'united states'
 ```
 
 Request params: `size: 50`
+
+**Pagination & Cursor Persistence:**
+- PDL uses scroll token pagination across runs to retrieve fresh candidate batches without re-querying previously seen profiles.
+- The scroll token is persisted to `pdl_cursor.json` on `RAILWAY_VOLUME_MOUNT_PATH` (or `.tmp/` fallback).
+- If the cursor expires or returns empty, the query re-anchors to a new search scroll session automatically.
 
 PDL level definitions: `cxo` = CMO, Chief Brand Officer, CEO, COO, President; `vp` = VP/SVP; `director` = Director/Head of Marketing.
 
@@ -310,13 +316,13 @@ https://api.mediastack.com/v1/news?access_key=YOUR_MEDIASTACK_API_KEY&countries=
 ```
 
 **Query Parameters (11 parameters):**
-1. `access_key` (required, string) - Your MediaStack API key
+1. `access_key` (required, string) - Your MediaStack API key (HTTPS paid plan)
 2. `countries` (optional, string) - ISO 3166-1 alpha-2 country code, value: "us"
-3. `keywords` (optional, string) - Comma-separated keywords: "rebrand,brand refresh,expansion,funding,Series A,Series B,Series C,merger,acquisition,new markets"
-4. `date` (optional, string) - Date in YYYY-MM-DD format, value: yesterday's date
+3. `keywords` (optional, string) - Comma-separated keywords: "rebrand,brand refresh,expansion,funding,Series A,Series B,Series C,merger,acquisition,new markets" (~30 keyword variations evaluated)
+4. `date` (optional, string) - Date range in YYYY-MM-DD format. For rebrand signals, a **90-day lookback window** (`${ninetyDaysAgo},${today}`) is applied to capture ongoing corporate rebrands and positioning shifts. For standard news, yesterday's date is used.
 5. `limit` (optional, number) - Number of results per page, value: 50 (max allowed)
 6. `sort` (optional, string) - Sort order, value: "published_desc" (newest first)
-7. `languages` (optional, string) - Not used (defaults to all)
+7. `languages` (optional, string) - Value: "en"
 8. `categories` (optional, string) - Not used (defaults to all)
 9. `sources` (optional, string) - Not used (defaults to all)
 10. `offset` (optional, number) - Pagination offset, value: 0 (first page only)
@@ -324,10 +330,10 @@ https://api.mediastack.com/v1/news?access_key=YOUR_MEDIASTACK_API_KEY&countries=
 
 **Date Calculation:**
 ```javascript
-// Calculate yesterday's date
-const yesterday = new Date();
-yesterday.setDate(yesterday.getDate() - 1);
-const dateParam = yesterday.toISOString().split('T')[0]; // Format: YYYY-MM-DD
+// Calculate 90-day lookback for rebrands vs yesterday for daily wire
+const dateParam = isRebrandQuery 
+  ? `${getDateDaysAgo(90)},${todayStr}` 
+  : getYesterdayString();
 ```
 
 **Response Structure:**
@@ -451,9 +457,9 @@ function extractCompanyName(article) {
 
 ### Input Source 4: PredictLeads API (M&A + Rebrand Event Tracker)
 
-**Purpose:** Track M&A, financing, and rebrand events on company pages. Now paginated with up to 3 pages per category (450 events max across all categories).
+**Purpose:** Track M&A, financing, and rebrand events on corporate news pages. Uses a paginated feed of up to 5 pages (150 events max per cycle).
 
-**Endpoint:** `GET https://predictleads.com/api/v3/discover/news_events`
+**Endpoint:** `GET https://predictleads.com/api/v3/companies/discover/news_events`
 
 **Authentication:** Two headers required:
 ```
@@ -461,16 +467,18 @@ X-Api-Key: PREDICTLEADS_API_KEY
 X-Api-Token: PREDICTLEADS_API_TOKEN
 ```
 
-**ML Architecture Fix (confirmed June 2026):** PredictLeads confirmed their ML architecture update now returns fully fresh events each day. Zero repeated event IDs verified across 5 consecutive days of production runs. Cross-category dedup by event ID still applied as a safety net.
+**ML Architecture Fix (confirmed June 2026):** PredictLeads confirmed their ML architecture update now returns fully fresh events each day. Zero repeated event IDs verified across production runs. Cross-category dedup by event ID still applied as a safety net.
 
-**Pagination:** Each page returns up to `PL_PAGE_SIZE` (30) events. The system fetches up to `PL_MAX_PAGES` (3) pages per category. If a page returns fewer than a full page, there are no more pages and the loop breaks. 1-second delay between pages.
+**Pagination & Feed Parameters:**
+- Endpoint queried with `events_category=events` and `category=events`
+- Each page returns `PL_PAGE_SIZE = 30` events
+- Paginated loop queries up to `PL_MAX_PAGES = 5` pages (up to 150 events max)
+- 1-second delay between page requests to respect rate limits
+- Breaks loop early if an empty page or fewer than 30 events are returned
 
-**Strategy:** Query each category with pagination:
-```javascript
-const MA_CATEGORIES = ['acquires', 'merges_with', 'sells_assets_to', 'receives_financing'];
-const REBRAND_CATEGORIES = ['rebrands_to'];
-// Up to 3 pages per category, deduplicate by event ID, post-filter client-side
-```
+**Event Classification:**
+- **Rebrand signals:** Identified by `event_type === 'brand_updates'`, or regex matching on title/summary for `rebrand`, `brand refresh`, `renamed to`, `new identity`.
+- **M&A signals:** Identified by event types or keywords for `acquires`, `merges_with`, `sells_assets_to`, `receives_financing`, `acquisition`, `merger`.
 
 **Response structure (JSON:API format):**
 - Events in `data[]` array
@@ -620,9 +628,66 @@ Queries 4–6 are restricted to press release wires — company-issued announcem
 
 ---
 
+### Input Source 6: AudienceLab API (Website Visitor & Brand Strategy Intent)
+
+**Purpose:** Ingest first-party high-intent digital signals: unmasked corporate website visitors (SuperPixel) and surging third-party research intent for brand strategy and repositioning topics (Brand Strategy Intent / BSI).
+
+**Endpoints:**
+- **SuperPixel (Website Visitor):** `GET /audiencelab/segments/pixel` (or via `AUDIENCELAB_PIXEL_URL`)
+- **Intent (Brand Strategy Intent):** `GET /audiencelab/segments/leads` (or via `AUDIENCELAB_INTENT_URL`)
+
+**Authentication:** `X-Api-Key: AUDIENCELAB_API_KEY` header
+
+**Volume Caps & Throttling:**
+- SuperPixel: Capped at **300 leads** per pipeline execution
+- Intent / BSI: Capped at **200 leads** per pipeline execution
+- Caps prevent downstream enrichment credit exhaustion and keep attention on highest-confidence accounts.
+
+**Cursor-Based Pagination & Crash-Resilient Commit:**
+- Pagination uses an ISO timestamp cursor persisted in `/data/audiencelab_cursor.json` (on `RAILWAY_VOLUME_MOUNT_PATH`) or `.tmp/audiencelab_cursor.json`.
+- **Critical Transaction Guarantee:** The cursor is saved and committed to persistent storage **ONLY AFTER** Workflow 4 confirms successful batch insertion into Airtable.
+- If the pipeline encounters network errors, process timeouts, or enrichment exceptions prior to Airtable write, the cursor remains uncommitted. This ensures zero lost signals upon the next scheduled run.
+
+**Signal Types Produced:**
+1. **Website Visitor:** Triggered when an executive from a qualified account visits Starfish web assets.
+2. **Brand Strategy Intent (BSI):** Triggered when a qualified company exhibits intent surge across 40+ tracked brand strategy, naming, and repositioning keywords.
+
+**Sample Signal Object:**
+```javascript
+{
+  type: "Brand Strategy Intent", // or "Website Visitor"
+  source: "AudienceLab",
+  source_url: company.website,
+  company: {
+    name: lead.company_name,
+    revenue: lead.company_revenue || null,
+    funding_stage: lead.funding_stage || null,
+    headquarters: { city: lead.city, state: lead.state, country: "United States" },
+    industry: lead.industry,
+    website: lead.domain,
+    employee_count: lead.employee_count
+  },
+  person: {
+    first_name: lead.first_name,
+    last_name: lead.last_name,
+    title: lead.title,
+    email: lead.email,
+    linkedin_url: lead.linkedin_url
+  },
+  intent: {
+    topics: lead.intent_topics || [],
+    score: lead.intent_score || null
+  },
+  detected_date: "YYYY-MM-DD",
+  raw_data: { /* full AudienceLab payload */ }
+}
+```
+
+---
+
 ## 2. Workflows
 
-**What workflows exist:** 8 workflows that run sequentially every day at 5:00 AM EST. Total execution time: 5-12 minutes for automated steps + up to 60 minutes for the PDL Telegram verification step (user-driven; auto-approves on timeout).
+**What workflows exist:** 8 core workflows + HubSpot CRM integration engine. The pipeline runs automatically on Mon/Wed/Thu at 6:40 AM EST (`40 6 * * 1,3,4`), followed by the automated HubSpot push cron on Tue/Wed/Thu at 8:00 AM EST (`0 8 * * 2,3,4`). Total execution time: 10-25 minutes automated + up to 60 minutes for PDL Telegram verification (with auto-approve timeout).
 
 ---
 
@@ -630,7 +695,7 @@ Queries 4–6 are restricted to press release wires — company-issued announcem
 
 **Location:** `instructions/workflow_1_fetch_signals.md` + `execution/workflow_1_fetch_signals.js`
 
-**Trigger:** Automatic cron job at 5:00 AM EST (cron expression: `0 5 * * *`, timezone: America/New_York)
+**Trigger:** Automatic cron job at 6:40 AM EST Mon/Wed/Thu (cron expression: `40 6 * * 1,3,4`, timezone: America/New_York) with 90-minute pipeline execution timeout guard (`PIPELINE_TIMEOUT_MS = 5400000`).
 
 **Input:** None (system-initiated)
 
@@ -824,22 +889,26 @@ const allSignals = [
   ...newsApiSignals
 ];
 
+// Save combined raw signals
 fs.writeFileSync(`.tmp/combined_raw_${today}.json`, JSON.stringify(allSignals, null, 2));
 
-console.log(`[Combined] Total: ${allSignals.length} (Apollo: ${apolloSignals.length}, PDL: ${pdlSignals.length}, MediaStack: ${mediaStackSignals.length}, PredictLeads: ${predictLeadsSignals.length}, NewsAPI: ${newsApiSignals.length})`);
+console.log(`[Combined] Total: ${allSignals.length} (Apollo: ${apolloSignals.length}, PDL: ${pdlSignals.length}, MediaStack: ${mediaStackSignals.length}, PredictLeads: ${predictLeadsSignals.length}, NewsAPI: ${newsApiSignals.length}, AudienceLab: ${audienceLabSignals.length})`);
 ```
 
-**Output:** Array of 40-120 raw signal objects
+**Execution Pipeline & Timeout Protection:**
+- Orchestrator (`main.js`) sets a 90-minute timeout guard (`PIPELINE_TIMEOUT_MS = 5400000`). If a third-party source hangs, the process aborts gracefully and fires a critical Telegram alert.
+- All 6 sources execute in parallel via `Promise.allSettled`.
+- Full execution output (stdout/stderr) is streamed directly to `.tmp/run_log_YYYYMMDD_HHMMSS.txt`.
+- Startup routine automatically cleans up `.tmp/` files older than 7 days.
 
+**Output:** Array of 40-150 raw signal objects across 6 sources
 **Output Location:** `.tmp/combined_raw_YYYYMMDD.json`
-
 **Return Value:** `allSignals` array passed to Workflow 2
-
 **Expected Execution Time:** 3-6 minutes
 
 **Error Handling:**
 - Each source wrapped in its own try/catch — one failure does NOT block others
-- If ALL FIVE fail: Send Telegram alert to Gideon, end run gracefully
+- If all 6 sources fail: Send Telegram alert to Gideon, end run gracefully
 - PredictLeads returning 0 M&A events is normal — not an error
 
 ---
@@ -900,11 +969,16 @@ The size filter function runs three checks in order:
 
 **Filter Rule:** If an M&A signal passes revenue checks, the system queries Apollo for the acquiring company to fetch up to 5 top C-Suite or marketing executives (`fetchMaCSuite`). This prevents Starfish from receiving generic M&A signals with no actionable contact.
 
-**Step 2.8: Rebrand Priority Boost**
+**Step 2.8: Rebrand Priority Boost & Claude Enrichment**
 
-All Rebrand signals are set to `priority: 'HIGH'` before Claude enrichment.
+All Rebrand signals are automatically set to `priority: 'HIGH'` prior to Claude enrichment.
 
-Each signal is sent to Claude with its type, company name, industry, revenue, employee count, and signal details. Claude returns a JSON object with `priority`, `brief`, `contact_approach`, `bespoke` (boolean), and `bespoke_reason` (string). 
+Each signal is enriched by Claude with its type, company name, industry, revenue, employee count, and details. Claude returns a JSON object containing:
+- `priority`: `HIGH`, `MEDIUM`, `LOW`
+- `brief`: Concise strategic assessment explaining why the event presents a branding opportunity
+- `contact_approach`: Tailored recommendation for reaching out to the executive
+- `bespoke`: Boolean flag indicating whether the lead demands handcrafted executive outreach
+- `bespoke_reason`: Detailed explanation if flagged bespoke
 
 **Bespoke Evaluation Rule (Feature A5):** Claude evaluates whether a signal requires custom, handcrafted outreach by a senior Starfish partner rather than an automated sequence. Signals are flagged `bespoke = true` if:
 1. The company is a widely recognized Fortune 100 or global household brand (Apple, Nike, Goldman Sachs, etc.).
@@ -912,30 +986,34 @@ Each signal is sent to Claude with its type, company name, industry, revenue, em
 3. The contact is a C-Suite executive at a company with 50,000+ employees.
 4. The situation is so specific that automated sequences would sound generic or tone-deaf.
 
-**Reclassification Rule (Features A3 & A4):** Immediately after Claude enrichment, `reclassifyNewsPressSignals()` scans `News/Press` signals:
-- **A3 (Funding):** If funding keywords (`series a`, `raises $`, `seed round`, etc.) match, reclassifies `type` to `"Funding"`.
-- **A4 (Job Change):** If appointment keywords (`appoints`, `joins as`, `new cmo`, etc.) AND marketing title keywords match, reclassifies `type` to `"Job Change"`.
-- A3 runs before A4 to ensure funding rounds with appointment mentions are correctly classified as Funding.
+**Step 2.10: Multi-Stage Signal Reclassification:**
+Immediately following enrichment, `reclassifyNewsPressSignals()` scans `News/Press` signals:
+- **A2 (Rebrand Reclassification):** Articles indicating brand repositioning, corporate name changes, or brand refresh are reclassified to `"Rebrand"`.
+- **A3 (Funding Reclassification):** Articles announcing venture capital or private equity funding rounds are separated into the dedicated `"Funding"` signal type.
+- **A4 (Job Change Reclassification):** Articles announcing new executive appointments with marketing titles are reclassified to `"Job Change"`.
 
-On failure during Claude enrichment, default values are assigned (priority: MEDIUM, brief: "Signal requires manual review.", bespoke: false).
+**Step 2.10b: Claude M&A Classification (`classifyMaSignal`):**
+For M&A signals, an additional Claude analysis pass parses raw announcement text to extract:
+- `acquiring_company`: Name of the buyer/parent
+- `acquired_company`: Name of the target entity
+- `deal_size`: Transaction value if disclosed
+- `deal_type`: Merger, acquisition, asset purchase, or financing
 
-Signal types supported: "Job Change", "News/Press", "M&A Activity", "Rebrand".
+**Supported Signal Types (7 total):**
+`Job Change`, `M&A Activity`, `Brand Strategy Intent`, `Website Visitor`, `News/Press`, `Rebrand`, `Funding`.
 
-Rate limit protection: 500ms delay between calls.
+Rate limit protection: 500ms delay between API calls.
 
-**Expected Result:** 10-25 signals with enrichment data
+**Expected Result:** 10-35 signals with enrichment data
 
-**Step 2.10: Save Filtered Signals**
+**Step 2.11: Save Filtered Signals**
 
 Save enriched signals to `.tmp/filtered_signals_YYYYMMDD.json`.
 
 **Output:** Array of 10-40 filtered and enriched signals
-
 **Output Location:** `.tmp/filtered_signals_YYYYMMDD.json`
-
 **Return Value:** `enrichedSignals` array passed to Workflow 3
-
-**Expected Execution Time:** 2-4 minutes (depends on Claude API latency)
+**Expected Execution Time:** 2-4 minutes
 
 **Error Handling:**
 - If Claude API fails for one signal: Assign default values, continue with next signal
@@ -961,18 +1039,18 @@ Before any deduplication, filter out signals where `company.name` matches known 
 
 **Step 3.1: Merge Duplicates Within the Incoming Batch**
 
-Before checking Airtable, merge signals that refer to the same company within the current batch. Groups by `normalizeCompanyName()`. For groups of 2+:
+Before checking Airtable, merge signals that refer to the same company and signal type within the current batch. Groups by `${normalizeCompanyName(signal.company.name)}::${signal.type}`:
 - Keep one base record (`group[0]`)
 - Combine signal details: `"⚡ SIGNAL SEEN Nx — Multiple sources confirm..."`
 - Combine all `source_url` values via `[...new Set(urls)]` joined with ` | `
 - If seen 2+ times, boost priority: LOW → MEDIUM, MEDIUM → HIGH
-- Supports all 4 signal types (Job Change, News/Press, M&A Activity, Rebrand)
+- Supports all 7 signal types (Job Change, M&A Activity, Brand Strategy Intent, Website Visitor, News/Press, Rebrand, Funding)
 
 **Step 3.2: Query Airtable for Recent Signals (with retry)**
 
 Query the Airtable `Signals` table for records from the **last 90 days** using `IS_AFTER({Date Detected}, '<91 days ago>')`. Only `Company Name` field is requested. No `maxRecords` cap — the SDK paginates automatically through all results. Companies seen in the last 90 days are dropped; companies last seen more than 90 days ago are eligible to re-appear.
 
-> **Important:** Airtable's `IS_AFTER` is **exclusive** (strictly greater than). Passing exactly 90 days ago would exclude records from that boundary date. The code uses `getDateDaysAgo(91)` so the 90-day boundary is included. (Fixed 2026-06-15 — was previously using `getDateDaysAgo(90)`.)
+> **Important:** Airtable's `IS_AFTER` is **exclusive** (strictly greater than). Passing exactly 90 days ago would exclude records from that boundary date. The code uses `getDateDaysAgo(91)` so the 90-day boundary is included.
 
 Dedup cap alerts: Telegram warning at 4,500 records, critical alert at 5,000 records.
 
@@ -982,15 +1060,17 @@ Includes retry logic: 2 attempts with 2-second delay. If both fail, dedup is ski
 
 Apply `normalizeCompanyName()` to all recent names and store in a `Set` for O(1) lookups. Normalization: lowercase, trim, remove all non-alphanumeric characters.
 
-**Step 3.4: Check Each Merged Signal Against Airtable History**
+**Step 3.4: Check Each Merged Signal Against Airtable History & Domain Registry**
 
 For each signal:
 1. Normalize its `company.name`
-2. Check if normalized name exists in the Set
-3. If found → move to `duplicatesFound`
-4. If not found → move to `deduplicatedSignals`
+2. Check if normalized name exists in the Set of recent Airtable companies → if found, move to `duplicatesFound`
+3. Check within-batch domain deduplication via `acceptedDomains` Set (based on root domain extracted from `company.website` or email domain). If another signal from the same root domain was already accepted in this batch, drop or consolidate to prevent multi-subsidiary noise.
+4. If not found in Airtable and domain is fresh → move to `deduplicatedSignals`
 
-If dedup was skipped due to Airtable failure, all merged signals pass through.
+**Step 3.4b: Cross-Type Bespoke Suppression (`bespoke_cross_type_suppressed`)**
+
+If any company has a signal marked `bespoke === true` in the current run, any standard automated signals for that same company are tagged `bespoke_cross_type_suppressed = true`. This prevents automated email sequences or standard outreach from conflicting with the bespoke executive outreach plan crafted for that account.
 
 **Step 3.5: Save Results**
 
@@ -1091,41 +1171,40 @@ Before email enrichment, fill missing revenue, industry, and website data via Ap
 
 **Apollo cache key:** extracted domain (from website) or company name. On cache hit, reuse stored enrichment data. On cache miss, call `POST /organizations/enrich` and store result. 400ms delay between calls.
 
-**Workflow 4 Quality Upgrades (Prompts 23–26 / Features A8, A9, A11, A12):**
-- **Domain Validation Enforcement (A8):** `isEmailDomainValid()` handles country-code TLDs (rejects `@sunlife.com.ph` against `sunlife.com`) and is enforced before every contact save.
-- **Extended Title Rejection & MLM Check (A9):** `REJECTED_TITLE_WORDS` expanded with 40+ non-target roles (Branch Manager, Product Manager, Copy Director). Added `isEmploymentStatusRejected()` (rejects "Seeking New Opportunity", "Open to Work") and `isMLMDistributor()` (rejects inflated ranks at direct-sales companies).
-- **Name Completeness Check (A11):** `isNameComplete()` rejects contacts with single-character initials (e.g., "Adeline H") or placeholders ("Unknown", "N/A").
-- **Database Reverification Script (A12):** `scripts/reverify_database.js` updated to run all quality checks against unverified records and new Airtable contacts.
+**Workflow 4 Quality Upgrades & Universal Broadcast Search:**
+- **Universal Broadcast Search (`findBroadcastContacts`):** Expanded from BSI to execute across **ALL signal types** (Job Change, M&A Activity, Rebrand, News/Press, Website Visitor, Brand Strategy Intent). Fetches up to 4 senior marketing and executive leaders per company. For M&A signals, broadcast search executes on **both** the acquiring and acquired organizations.
+- **Staggered Send Day Assignment (`getSendDay`):** Contacts are assigned an outreach schedule according to their seniority and role:
+  - **Day 1:** CMO / VP Marketing / VP Brand
+  - **Day 2:** CEO / President
+  - **Day 3:** COO
+  - **Day 4:** Director of Marketing / Brand Director / Head of Marketing
+  - **Day 5:** Head of Communications / PR Director
+  - Stored in Airtable `Send Day`, pushed to HubSpot `send_day`, and badged in email digests.
+- **Domain Validation Enforcement (A8):** `_isEmailDomainValid()` handles country-code TLD edge cases (rejects `@sunlife.com.ph` against `sunlife.com`) and is enforced at every contact save point.
+- **Extended Title Rejection & MLM Check (A9):** `REJECTED_TITLE_WORDS` expanded with 40+ non-target roles (Branch Manager, Product Manager, Copy Director). Added `isEmploymentStatusRejected()` (rejects "Seeking New Opportunity", "Open to Work") and `isMLMDistributor()` (rejects inflated direct-sales ranks).
+- **Name Completeness Check (A11):** `isNameComplete()` rejects contacts with single-character initials (e.g. "Adeline H") or placeholders ("Unknown", "N/A").
+- **Corporate Employee Check:** `isCorporateEmployee()` rejects non-corporate profiles and independent contractors.
+- **Multi-Stage Email Verification:** `verifyEmail()` cascade (Hunter verify, SMTP/DNS syntax, MX checks).
+- **Claude Multi-Touch Pre-generation:** Attaches or generates 10 Claude email touches (`email_1_subject` ... `email_10_body`) directly during Airtable insertion or backlog enrichment.
 
-For each signal, find the best available email address using `findBroadcastContacts()` (universal broadcast) or the 7-step cascade. **Apollo always runs before Hunter across all signal types.** All email candidates are validated with `verifyEmail()` (imported from `utils/email_validator.js`).
-
-**Circuit breakers:** 3 consecutive failures → API blocked for 5 min. 401, 429, and **422** (domain not in database — "not found", not an outage) do **NOT** trip the circuit.
-
-**BSI signals** use a separate 4-tier waterfall (see Workflow 4b in `workflow_4_save_to_airtable.md`). All BSI contacts must pass `isBSIAllowedTitle()` — only CMO/VP Marketing/Head/Director of Marketing-level roles are accepted (or C-Suite fallbacks). Contacts with irrelevant titles (or from Non-Profit/Gov/MLM industries) are dropped before Airtable. BSI signals spawn up to 5 Airtable records per company with Send Days assigned (Day 1: CMO, Day 2: CEO, etc.).
-
-**Cascade order for non-BSI (stops at first valid result):**
-
-1. **Apollo people/match** (Job Change only) — uses person's LinkedIn URL. Rejects if email domain doesn't match company's known domain.
-2. **Puppeteer domain discovery** — if no website exists, Google the company name and validate via title/h1 matching. Falls back from Google to DuckDuckGo if CAPTCHA detected.
-3. **Hunter email-finder** (Job Change only) — first name + last name + domain lookup. Trusts results with score >= 70.
-4. **Apollo exec search + Hunter person-finder** (News/Press only — added 2026-06-15) — `apolloFindExec(domain)` finds the marketing/brand exec. If found, immediately calls Hunter's email-finder for that specific person (targeted, score >= 70). Returns early if email found.
-5. **Hunter domain-search** (News/Press & M&A only) — finds best marketing/exec email at domain. Only runs if step 4 found nothing. Also captures email pattern for step 6.
-6. **Hunter pattern + verify** — apply Hunter's email pattern to a name (the person for Job Change; Hunter's exec or Apollo-discovered exec for other types), then verify via Hunter email-verifier. Falls back to Puppeteer Google scrape for pattern if Hunter has none.
-7. **Puppeteer web scraping** — Google search + company website scrape. Validates email domain against company's known domain before accepting.
-
-**Contact Info format:**
-- **Job Change:** `Name: {first} {last}\nTitle: {title}\nLinkedIn: {url}\nEmail: {email}`
-- **News/Press & M&A:** `Email: {email} (via {source})` or `Company Website: {url}` or `Contact info not available`
+**Cascade order for contact discovery (stops at first valid result):**
+1. **Universal Broadcast Search** (`findBroadcastContacts`) — queries Apollo for up to 4 senior leaders per company.
+2. **Apollo people/match** (Job Change only) — uses person's LinkedIn URL. Rejects if email domain doesn't match company's known domain.
+3. **Puppeteer domain discovery** — if no website exists, Google search with title/h1 verification.
+4. **Hunter email-finder** (Job Change only) — first name + last name + domain lookup (score >= 70).
+5. **Apollo exec search + Hunter person-finder** — targeted lookup for marketing/brand executive.
+6. **Hunter domain-search** — finds best marketing/exec email at domain.
+7. **Hunter pattern + verify** — applies domain email pattern to contact name and verifies via Hunter.
+8. **Puppeteer web scraping** — Google search + company website scrape with strict domain validation.
 
 **Step 4.2: Format Signals for Airtable**
 
-**Airtable Record Structure (15 fields):**
+**Airtable Schema Support (7 Signal Types):**
+`"Job Change"`, `"News/Press"`, `"M&A Activity"`, `"Rebrand"`, `"Website Visitor"`, `"Brand Strategy Intent"`, `"Funding"`.
 
-Signal Type field supports 6 values: `"Job Change"`, `"News/Press"`, `"M&A Activity"`, `"Rebrand"`, `"Website Visitor"`, `"Brand Strategy Intent"`.
+`formatSignalDetails()` handles all signal types including Rebrand and M&A deals. If the signal was merged in Workflow 3 (starts with `"⚡ SIGNAL SEEN"`), the pre-built details are preserved. Truncated to 2000 chars.
 
-`formatSignalDetails()` handles all 4 signal types including Rebrand (`"{company} is rebranding to {new_name}"`). If the signal was merged in Workflow 3 (starts with `"⚡ SIGNAL SEEN"`), the pre-built details are preserved. Truncated to 2000 chars.
-
-`formatContactInfo()` includes email from enrichment cascade when available.
+`formatContactInfo()` includes structured contact details (Name, Title, Email, LinkedIn) and is parsed server-side by `parseContactInfo()`.
 
 **Step 4.3: Batch Insert to Airtable**
 
@@ -1133,21 +1212,21 @@ Signal Type field supports 6 values: `"Job Change"`, `"News/Press"`, `"M&A Activ
 - **Maximum records per batch:** 10
 - **Wait time between batches:** 1000ms (1 second)
 - **Batch failure fallback:** If a batch insert fails, falls back to **individual record insertion** for that batch (so one bad record cannot kill 9 valid ones). 300ms delay between individual inserts.
+- **Write timeout:** 30 seconds per operation.
 
 Failed records saved to `.tmp/airtable_failures_YYYYMMDD.json` and Telegram alert sent.
 
-**Step 4.4: Verify Insertion**
+**Step 4.4: Verify Insertion & Commit AudienceLab Cursor**
 
-Verification query: `IS_SAME({Date Detected}, '${todayStr}', 'day')` — counts records with today's date.
+- Verification query: `IS_SAME({Date Detected}, '${todayStr}', 'day')` — counts records with today's date.
+- **AudienceLab Cursor Commit:** Upon successful verification of Airtable save, commits the AudienceLab pagination cursor timestamp to persistent storage (`/data/audiencelab_cursor.json` or `RAILWAY_VOLUME_MOUNT_PATH`).
 
 **Step 4.5: Log Results**
 
 Logs total to insert, batch count, inserted count, failed count, verification count, and SUCCESS/PARTIAL FAILURE status to `.tmp/airtable_log_YYYYMMDD.txt`.
 
 **Output:** Count of records successfully inserted (number)
-
 **Return Value:** `totalInserted` count passed to Workflow 5 and 6 for reporting
-
 **Expected Execution Time:** 1-3 minutes (depends on batch count)
 
 **Error Handling:**
@@ -1907,7 +1986,238 @@ If Telegram fails, only log to console (which Gideon can see in Railway logs, bu
 - If Telegram API fails: Log to console only, do NOT save to `.tmp/`, do NOT alert anyone
 - If bot token is invalid: Log to console, continue (will be caught in production testing)
 - If chat ID is invalid: Log to console, continue
-- Telegram failures are non-critical and do NOT block the pipeline
+---
+
+### Workflow 7: `hubspot_crm_integration`
+
+**Location:** `hubspot/hsHttp.js`, `hubspot/enrollmentGate.js`, `hubspot/enrollmentQueue.js`, `hubspot/sequenceRouting.js`, `hubspot/pushSignalToHubSpot.js`, `hubspot/generateClaudeEmails.js`, `hubspot/pushPendingSignals.js`; Maintenance scripts in `scripts/`
+
+**Trigger:**
+- **Automated Batch Push:** Railway cron job at 8:00 AM EST Tue/Wed/Thu (`0 8 * * 2,3,4`) via `pushPendingSignals.js`.
+- **Manual Dashboard Push:** On-demand via `POST /api/signals/:id/push-to-hubspot` (full signal push) or `POST /api/signals/:id/push-contact` (individual contact push).
+
+**Purpose:** Comprehensive CRM automation engine that pushes qualified signals to HubSpot, associates contacts with company records, assigns sales owners, performs A/B group allocation, generates 10-touch Claude emails with prompt caching, substitutes personalization tokens, and regulates sequence enrollment through soft-launch throttling.
+
+**Core Architecture & Modules:**
+
+1. **Sender Profiles & Owner Assignment (`sequenceRouting.js`):**
+
+   **SENDER_CONFIGS — 5 configured senders:**
+   | Sender Email | Person | Role |
+   |---|---|---|
+   | `david@starfishco.com` | David | Job Change / M&A Activity / Funding |
+   | `zack@starfishco.com` | Zack | Website Visitor / Rebrand |
+   | `zack@starfishbci.com` | Zack BCI | Dedicated BSI/BCI sequences |
+   | `andrew@starfishco.com` | Andrew Bell | News/Press; Starfish alternating |
+   | `cole@starfishco.com` | Cole Straughn | Brand Strategy Intent; Starfish alternating |
+
+   **Fallback:** `{ firstName: '', meetingLink: null }` — `null` meetingLink (not empty string) prevents `href=""` broken anchor tags. When meetingLink is null, Claude is told to write meeting requests as plain text only.
+
+   **Permanent Routing Rules (Claude group — never change these):**
+   | Signal Type | Sender |
+   |---|---|
+   | Brand Strategy Intent (BSI) | Cole Straughn (fixed — never alternates) |
+   | News/Press | Andrew Bell (fixed — never alternates) |
+   | Job Change / M&A Activity / Funding | David |
+   | Website Visitor / Rebrand | Zack |
+
+   **Starfish group:** 50/50 alternating between Cole and Andrew via module-level `coleAndrewIndex` counter.
+
+   > **Critical:** Backfill scripts must never call `getSequenceRoute()` — it increments the Starfish alternating counter as a side effect. Use a local `getSenderConfig()` instead.
+
+2. **A/B Testing Allocation:**
+   - **General Signals:** 75% Starfish Control / 25% Claude Variant.
+   - **Brand Strategy Intent (BSI):** 50% Starfish Control / 50% Claude Variant.
+   - **Bespoke Signals:** 100% Starfish Control / 0% Claude Variant (exempt from automated Claude testing to allow handcrafted partner outreach).
+   - Stored in Airtable as `ab_test_group` ('Starfish' | 'Claude') and mapped to HubSpot contact property `ab_test_group`.
+
+3. **Claude Sonnet Multi-Touch Email Generator (`generateClaudeEmails.js`):**
+   - Uses `claude-sonnet-4-6` for email generation; `claude-haiku-4-5-20251001` for signal enrichment.
+   - **Touch counts:** 10 touches for all signal types; 9 touches for Website Visitor.
+   - **Prompt Caching (`cache_control: { type: 'ephemeral' }`):** Two cache breakpoints — (1) `MASTER_PROMPT` instructions and (2) `SIGNAL_BLOCKS` context — reducing latency by up to 80% and cutting token costs significantly.
+   - **Proof Clients Injection:** Dynamically pulls verified Starfish case studies from `data/proof_clients.js` matched against the signal's industry and context.
+   - Calls-to-action embed the sender's personalized booking link as styled HTML hyperlinked text.
+
+4. **Three-Layer Sign-Off Enforcement:**
+
+   All emails must end with `Best,` on its own line. No sender name ever appears after it. This is enforced at three independent layers:
+
+   **Layer 1 — MASTER_PROMPT instruction (line 78 of `generateClaudeEmails.js`):**
+   > "Sign off every email body with 'Best,' on its own line only. Do NOT write a sender name after it — no {{sender.firstname}}, no hardcoded name."
+
+   **Layer 2 — Programmatic guard in `generateClaudeEmails.js` (after JSON parse):**
+   ```js
+   const SIGN_OFF_GUARD = /(\nBest,[ \t]*\n)(\s*[A-Z][a-z]+\s*)$/;
+   emails[key] = original.replace(SIGN_OFF_GUARD, '\nBest,');
+   ```
+
+   **Layer 3 — `substituteTokens()` guard (all 6 files that contain this function):**
+   ```js
+   .replace(/\nBest,[ \t]*\n\s*[A-Z][a-z]+\s*$/, '\nBest,')
+   ```
+
+   Files with `substituteTokens`: `pushSignalToHubSpot.js`, `generate_claude_emails_backlog.js`, `generate_missing_claude_emails.js`, `fix_placeholder_tokens.js`, `enrich_rebrand_skipped.js`, `reroute_rebrand_to_new_sequence.js`.
+
+5. **`{{sender.firstname}}` Token Permanently Removed:**
+   - `substituteTokens()` in all 6 files strips `{{sender.firstname}}` → `''`.
+   - Token never appears in MASTER_PROMPT and is never generated by Claude.
+   - `tokenVars` in `pushSignalToHubSpot.js` has NO `senderFirstName` field.
+
+6. **Meeting Link Routing Rules:**
+   | Signal Type | Sender | URL Slug |
+   |---|---|---|
+   | Job Change / M&A Activity / Funding | David | `david5100` |
+   | Website Visitor / Rebrand | Zack | `zack-kessler` |
+   | Brand Strategy Intent | Cole | `cole-straughn` |
+   | News/Press | Andrew | `andrew3223` |
+
+7. **Token Substitution & Clean-up (`pushSignalToHubSpot.js`):**
+   - Before saving to Airtable or enrolling, substitutes template tokens:
+     - `{{contact.firstname}}` → Contact's first name
+     - `{{contact.company}}` → Company name
+     - `{{owner.meetings_link}}` → Assigned sender's HubSpot booking link
+     - `{{TargetCo}}` → Acquired company name (for M&A signals)
+     - `{{Sector}}` → Company industry
+     - `{{sender.firstname}}` → `''` (stripped — sign-off is "Best," only)
+   - Sign-Off guard: Regex scans and strips any hallucinated sender name appearing after "Best,".
+
+8. **Rebrand Sequences (permanent IDs):**
+   - Starfish Rebrand sequence: `310220684`
+   - Claude Rebrand sequence: `310704131`
+   - Managed by `reroute_rebrand_to_new_sequence.js` for contacts needing migration.
+
+9. **HubSpot HTTP Client (`hsHttp.js`):**
+   - Thin `fetch` wrapper used by all HubSpot API calls within the enrollment system.
+   - Automatic exponential backoff on 429 (rate-limit) and 5xx server errors.
+   - HubSpot token read from `HUBSPOT_PRIVATE_APP_TOKEN`. Never logged.
+
+10. **Enrollment Gate (`enrollmentGate.js`):**
+   - Guards every contact before any property write or sequence enrollment.
+   - **Startup check:** reads the `signal_enroll_status` property from HubSpot and verifies all 6 enum values exist (`ready`, `in_workflow`, `enrolled`, `no_route`, `legacy`, `skip`). Fails closed (gate forced to `off`) if any value is missing.
+   - **Circuit breaker:** counts contacts with status `ready`. If count ≥ `HS_GATE_BREAKER_READY_MAX` (default 100), blocks the entire run with a Telegram alert. `in_workflow` is NOT counted — a large in_workflow queue is healthy.
+   - **Per-run cap:** releases at most `HS_GATE_RUN_MAX` contacts per run (default 10, production 50).
+   - **Check-before-write:** reads each contact's current status before writing. Protected statuses (`legacy`, `skip`, `enrolled`, `in_workflow`, `no_route`) are never overwritten — not even `send_day` or A/B group are written.
+   - **Modes (HS_GATE_MODE):** `off` = gate does nothing (safe default). `log` = reads and logs decisions, zero writes. `on` = full gate.
+   - **signal_enroll_status values:**
+
+     | Value | Meaning | Who sets it |
+     |---|---|---|
+     | `ready` | New contact; release to workflow now | Pipeline gate |
+     | `in_workflow` | Workflow picked it up; in delay steps | HubSpot workflow |
+     | `enrolled` | Placed in a sequence | HubSpot workflow; pipeline after direct enrollment |
+     | `no_route` | Workflow ended without a sequence | HubSpot workflow |
+     | `legacy` | Existed before this gate. Never enroll. | Backfill script |
+     | `skip` | Manual suppression. Never enroll. | Pipeline (Google Sheet flow) |
+
+   - **Backfill scripts (`scripts/backfill_enroll_status_dry_run.js`, `scripts/backfill_enroll_status_apply.js`):**
+     - Stamp pre-gate signal contacts (those with `send_day` set) as `legacy`.
+     - Stamp new unprocessed contacts as `ready` using `--newer` + `--status=ready` flags.
+     - Support `--cutoff=<ISO>`, `--status=<value>`, and `--newer` flags. Safe to re-run.
+   - **Gate monitor (`scripts/gate_monitor.js`):** Daily Telegram report of enrollment health — counts by status, circuit-breaker state, oldest ready contact.
+
+11. **Soft-Launch Throttle Queue (`enrollmentQueue.js`):**
+   - Calls enrollment gate before writing any HubSpot property to any contact.
+   - Caps daily enrollments based on `LAUNCH_DATE` to protect domain reputation:
+     - **Week 1:** Maximum 50 enrollments/day
+     - **Week 2:** Maximum 300 enrollments/day
+     - **Week 3+:** Maximum 900 enrollments/day
+   - **Outreach Day Gate:** Restricts automated sequence enrollments to Tuesday, Wednesday, and Thursday only.
+
+12. **Automated Batch Processing (`pushPendingSignals.js`):**
+    - Queries Airtable for unpushed records detected in the last 3 days (`{HubSpot Pushed} != 1` and `{Date Detected} >= 3 days ago`).
+    - Pushes up to 20 records per execution.
+    - Updates `HubSpot Pushed = true`, records `hubspot_contact_url`, and logs company association IDs in Airtable.
+
+---
+
+### Maintenance & Backfill Scripts (`scripts/`)
+
+One-time and recurring maintenance scripts run manually from the terminal by Gideon. Never triggered by the automated pipeline. Each loads `.env` via `node --env-file=.env scripts/<filename>.js`.
+
+**Sign-off & Token Fixes:**
+
+| Script | Purpose | Result |
+|---|---|---|
+| `fix_sender_signoff.js` | Retroactively strips hardcoded sender names baked into stored email bodies ("Best,\nAndrew", "Best,\nCole", etc.). Strips `{{sender.firstname}}` tokens. Updates both Airtable and HubSpot. | 676/685 contacts fixed in first run; re-run caught remainder |
+| `fix_placeholder_tokens.js` | Substitutes all `{{contact.firstname}}`, `{{contact.company}}`, `{{owner.meetings_link}}`, `{{TargetCo}}`, `{{Sector}}` tokens in all stored email bodies. Applies sign-off guard. | Full backfill of token substitution |
+
+**Meeting Link Fixes:**
+
+| Script | Purpose | Result |
+|---|---|---|
+| `fix_meeting_links.js` | Audits all pushed claude-group contacts for wrong or missing booking links across Email 1, 4, and 6 bodies. Patches both Airtable and HubSpot. Flags: `--fix`, `--type="Signal Type"`, `--batch=N`. | 326 contacts fixed (873 wrong links, 71 missing); 0 failed |
+
+`fix_meeting_links.js` handles two failure modes:
+- **WRONG LINK** — a `meetings.hubspot.com` URL is present but belongs to the wrong sender. The URL is swapped in-place, preserving the existing anchor label.
+- **MISSING LINK** — no `meetings.hubspot.com` URL at all. An `<a href="...">Grab 20 minutes with me</a>` anchor is injected just before "Best,".
+
+**Email Content Backfill:**
+
+| Script | Purpose |
+|---|---|
+| `generate_claude_emails_backlog.js` | Full 10-touch Claude email backfill for contacts missing generated copy. Deduplicates by email — writes to all BSI records sharing an email address. |
+| `generate_missing_claude_emails.js` | Generates touches 8–10 (or 7–9 for Website Visitor) for contacts on the old 7-touch system. |
+| `generate_email_subjects_only.js` | Subject-lines-only backfill. Uses Claude Haiku (max_tokens 600 — cheap). Skips contacts that already have subjects. Result: 716/723 processed. |
+| `backfill_email_subjects.js` | Earlier subject backfill utility (superseded by `generate_email_subjects_only.js`). |
+
+**Rebrand Re-routing:**
+
+| Script | Purpose |
+|---|---|
+| `reroute_rebrand_to_new_sequence.js` | Moves Rebrand contacts from legacy sequences to dedicated Rebrand sequences (Starfish `310220684` / Claude `310704131`). |
+| `enrich_rebrand_skipped.js` | Enriches Rebrand contacts that were skipped during the live pipeline (missing Claude emails, tokens, or meeting links). |
+
+**Audit & Diagnostic:**
+
+| Script | Purpose |
+|---|---|
+| `audit_hubspot_contacts.js` | Full audit of HubSpot contacts pushed by the pipeline — checks for missing properties, sequence enrollment, and data consistency. |
+| `check_pushed_contacts.js` | Summary report of all contacts marked HubSpot Pushed in Airtable. |
+| `check_unpushed_signals.js` | Lists Airtable signals not yet pushed to HubSpot. |
+| `check_pipeline_stats.js` | Aggregate statistics on pipeline run volumes, push rates, and signal distribution. |
+| `scan_incomplete_claude_emails.js` | Finds contacts in Airtable that have missing or partially generated Claude email touches. |
+| `scan_unenrolled_contacts.js` | Finds HubSpot contacts that were pushed but never enrolled in a sequence. |
+| `check_hubspot_sequences.js` | Lists all active HubSpot sequences and their current IDs. |
+| `list_hubspot_properties.js` | Lists all custom contact properties configured in HubSpot. |
+| `check_new_signals.js` | Quick check on the most recent Airtable signal records. |
+| `check_audiencelab_signals.js` | Audits AudienceLab (Website Visitor + BSI) signal quality and cursor state. |
+| `check_contact_titles.js` | Verifies that stored contact titles meet target seniority rules. |
+| `count_rebrand_signals.js` | Counts Rebrand signal records in Airtable. |
+
+**Re-enrichment:**
+
+| Script | Purpose |
+|---|---|
+| `re_enrich_contacts.js` | Re-run Apollo/Hunter enrichment on stored Airtable contacts. |
+| `reverify_database.js` | Re-run email verification on all stored contact emails. |
+| `enrich_no_contact_signals.js` | Fill in missing contact info for signals that had no contact on insert. |
+| `enrich_ma_acquired_company.js` | Fill Acquired Company field for M&A signals missing that data. |
+
+**Fix Utilities:**
+
+| Script | Purpose |
+|---|---|
+| `push_backlog_signals.js` | Push Airtable records that missed the automated HubSpot cron window. |
+| `fix_bci_owner_contacts.js` | Fix HubSpot Owner ID for BCI contacts assigned the wrong owner. |
+| `fix_bci_email_contacts.js` | Fix contact email mismatches in BCI records. |
+| `clean_hubspot_contacts.js` | Remove duplicate or test contacts from HubSpot. |
+| `get_refresh_token.js` | Regenerate Google OAuth2 refresh token. Run when `invalid_grant` error appears on Sheets writes. |
+
+**Enrollment Gate Utilities:**
+
+| Script | Purpose |
+|---|---|
+| `backfill_enroll_status_dry_run.js` | Scan all HubSpot signal contacts and report what `backfill_enroll_status_apply.js` would stamp. No writes. Outputs `backfill_dryrun_report.json`. Flags: `--cutoff=<ISO>`, `--status=<value>` (default `legacy`), `--newer` (inverts date filter). |
+| `backfill_enroll_status_apply.js` | Stamp `signal_enroll_status` on signal contacts (those with `send_day` set). Requires `--confirm`. Safe to re-run. Only touches contacts whose status is currently empty. Outputs `backfill_apply_report.json`. |
+| `gate_monitor.js` | Daily gate health report: counts contacts by status, checks circuit-breaker threshold, reports oldest `ready` contact. Sends summary to Telegram. |
+
+**Test Utilities:**
+
+| Script | Purpose |
+|---|---|
+| `test_airtable_email_fields.js` | Verify Airtable email body fields are populated correctly. |
+| `test_audiencelab.js` | Test AudienceLab API connection and cursor state. |
+| `test_sender_fix.js` | Test sign-off guard and sender token substitution logic end-to-end. |
 
 ---
 
@@ -2108,31 +2418,40 @@ Starfish Signals - Monday, May 12, 2026 - 5 New Opportunities
 **Frequency:** Once per day at approximately 5:03 AM EST  
 **Record Count:** 3-15 new records per day  
 
-**Record Structure (15 fields per record):**
+**Record Structure (Complete Production Schema):**
 
-| # | Field Name | Type | Sample Value |
-|---|------------|------|--------------|
+The table supports 7 signal types: `"Job Change"`, `"News/Press"`, `"M&A Activity"`, `"Rebrand"`, `"Website Visitor"`, `"Brand Strategy Intent"`, `"Funding"`.
+
+| # | Field Name | Type | Notes / Sample Value |
+|---|------------|------|----------------------|
 | 1 | Company Name | Single line text | "Acme Corporation" |
-| 2 | Signal Type | Single select | "Job Change" |
-| 3 | Signal Details | Long text | "John Smith joined Acme Corporation as VP Marketing. Company: Technology industry, $250M revenue, 1,500 employees." |
-| 4 | Contact Info | Long text | `Name: John Smith\nTitle: VP Marketing\nLinkedIn: ...\nEmail: john@acme.com` for Job Change; `Email: john@acme.com (via Hunter)` for News/M&A |
-| 5 | Company Revenue | Number | 250000000 |
-| 6 | Company Funding Stage | Single line text | "Series C" |
-| 7 | Industry | Single line text | "Technology" |
-| 8 | Date Detected | Date | 2026-05-12 |
-| 9 | Priority | Single select | "HIGH" |
-| 10 | Brief | Long text | "New VP Marketing at high-growth tech company indicates potential brand refresh. Recent Series C funding suggests budget for strategic rebranding." |
-| 11 | Contact Approach | Long text | "Reach out to John within first 30 days with case studies of tech rebrands post-Series C." |
-| 12 | Source URL | URL | "https://linkedin.com/in/johnsmith" |
-| 13 | Status | Single select | "New" |
-| 14 | Created At | Created time | 2026-05-12 05:03:15 |
-| 15 | Last Modified | Last modified time | 2026-05-12 05:03:15 |
+| 2 | Signal Type | Single select | `Job Change`, `M&A Activity`, `Brand Strategy Intent`, `Website Visitor`, `News/Press`, `Rebrand`, `Funding` |
+| 3 | Signal Details | Long text | Trigger event, acquisition summary, or surge topics |
+| 4 | Contact Info | Long text | Structured multi-line block: `Name: John Smith\nTitle: VP Marketing\nLinkedIn: ...\nEmail: john@acme.com` |
+| 5 | Company Revenue | Number | Annual revenue in USD (e.g. 250000000) |
+| 6 | Company Funding Stage | Single line text | e.g. "Series C", "Seed" |
+| 7 | Industry | Single line text | Company's primary industry |
+| 8 | Date Detected | Date | YYYY-MM-DD (Eastern Time) |
+| 9 | Priority | Single select | `HIGH`, `MEDIUM`, `LOW` |
+| 10 | Brief | Long text | Claude-generated strategic opportunity brief |
+| 11 | Contact Approach | Long text | Claude-generated suggested outreach angle |
+| 12 | Source URL | URL | Link to news article, PR wire, or LinkedIn profile |
+| 13 | Status | Single select | `New`, `In Progress`, `Contacted`, `Won`, `Not a Fit` (default: `New`) |
+| 14 | Send Day | Number | 1–5 (Staggered outreach day assigned by seniority via `getSendDay`) |
+| 15 | HubSpot Pushed | Checkbox | `true` if contact has been pushed to HubSpot |
+| 16 | Acquired Company | Single line text | Target entity name (for M&A signals) |
+| 17 | Acquired Company Industry | Single line text | Industry of acquired target (for M&A signals) |
+| 18 | Bespoke | Checkbox | Flagged `true` if deal size $1B+, Fortune 100, or requires handcrafted partner outreach |
+| 19 | Bespoke Reason | Long text | Claude explanation of bespoke qualification |
+| 20 | ab_test_group | Single select | `'Starfish'` (control sequence) or `'Claude'` (10-touch AI variant) |
+| 21 | claude_generated | Checkbox | `true` if multi-touch Claude email copy has been generated |
+| 22 | hubspot_contact_url | URL | Direct link to contact record in HubSpot CRM |
+| 23 | hubspot_company_id | Single line text | HubSpot Company Object ID |
+| 24 | Email 1 Subject ... Email 10 Body | Long text | Pre-generated 10-touch Claude email copy (Touches 1 through 10) |
+| 25 | Created At | Created time | Auto-set timestamp |
+| 26 | Last Modified | Last modified time | Auto-set timestamp |
 
-**Access:** Shared with david@starfishco.com and zack.k@starfishco.com via Airtable invite
-
-**Retention:** Permanent (no auto-deletion)
-
-**View Configuration:** Default view shows all records sorted by Date Detected (newest first), filtered by Status = "New"
+**Access:** Shared with Starfish outreach and management team via Airtable & React Dashboard.
 
 ---
 
@@ -2335,36 +2654,34 @@ Top 3 Signals:
 
 ---
 
-### Secondary Storage: Local Temporary Files
+### Secondary Storage: Local Temporary Files & Persistent Volumes
 
-**Location:** `.tmp/` directory in project root  
-**Purpose:** Raw data, logs, debugging, audit trail  
-**Lifespan:** Varies by file type (7-90 days, see Output 4)  
-**Cleanup:** Manual deletion by Gideon after retention period  
-**Git:** Directory is in `.gitignore`, never committed  
-**Deployment:** Not deployed to Railway (local only, Railway has separate logs)
+**Location:** `.tmp/` directory in project root and `/data` persistent volume mount (`RAILWAY_VOLUME_MOUNT_PATH`)  
+**Purpose:** Raw responses, live run logs, cursor persistence, debugging, and audit trail  
+**Lifespan & Automated Cleanup:**
+- **Automated Retention:** The startup routine executes `cleanupOldTmpFiles(7)` which automatically sweeps and deletes `.tmp/` files older than 7 days.
+- **Persistent Cursors:** Cursors (`pdl_cursor.json` and `audiencelab_cursor.json`) are stored on the Railway persistent volume (`RAILWAY_VOLUME_MOUNT_PATH`) so pagination state survives process restarts and redeployments.
+- **Streaming Live Run Logs:** Every pipeline execution creates `.tmp/run_log_YYYYMMDD_HHMMSS.txt` capturing full stdout and stderr live streams.
 
 **Directory Structure:**
 ```
 .tmp/
-├── apollo_raw_20260512.json
-├── mediastack_raw_20260512.json
-├── predictleads_raw_20260512.json
-├── combined_raw_20260512.json
-├── filtered_signals_20260512.json
-├── final_signals_20260512.json
-├── duplicates_removed_20260512.json
-├── airtable_log_20260512.txt
-├── email_log_20260512.txt
-├── error_log_20260512.txt (if errors occur)
-├── claude_failures_20260512.json (if Claude fails)
-├── airtable_failures_20260512.json (if Airtable fails)
-└── unsent_email_20260512.html (if email fails)
+├── run_log_20261005_064000.txt (complete live stdout/stderr stream)
+├── apollo_raw_20261005.json
+├── mediastack_raw_20261005.json
+├── predictleads_raw_20261005.json
+├── combined_raw_20261005.json
+├── filtered_signals_20261005.json
+├── final_signals_20261005.json
+├── duplicates_removed_20261005.json
+├── airtable_log_20261005.txt
+├── email_log_20261005.txt
+└── pdl_cursor.json (fallback if no volume mounted)
+
+/data/ (Railway Persistent Volume Mount)
+├── audiencelab_cursor.json (committed only after Airtable save)
+└── pdl_cursor.json (scroll token pagination cursor)
 ```
-
-**Total Daily Storage:** 500KB - 2MB per day (depends on signal volume and errors)
-
-**Total Pilot Storage:** 5-20MB for 10-day pilot
 
 ---
 
@@ -2464,46 +2781,84 @@ GOOGLE_REFRESH_TOKEN=your_google_refresh_token
 SKIP_SHEETS_SYNC=false
 ```
 
-**Category 9: System (3 variables)**
+**Category 9: System & Volume Mounts (4 variables)**
 ```bash
 NODE_ENV=production
 TZ=America/New_York
-CRON_SCHEDULE=0 5 * * *
+CRON_SCHEDULE=40 6 * * 1,3,4
+PIPELINE_TIMEOUT_MS=5400000
+RAILWAY_VOLUME_MOUNT_PATH=/data
 ```
 
-**Total:** 34 environment variables
+**Category 10: HubSpot Integration (6 variables)**
+```bash
+HUBSPOT_PRIVATE_APP_TOKEN=your_private_app_token
+HUBSPOT_PUSH_CRON=0 8 * * 2,3,4
+AUTO_PUSH_TO_HUBSPOT=true
+HUBSPOT_ANDREW_OWNER_ID=your_andrew_owner_id
+HUBSPOT_COLE_OWNER_ID=your_cole_owner_id
+HUBSPOT_ANDREW_MEETINGS_LINK=https://meetings.hubspot.com/andrew-bell
+HUBSPOT_COLE_MEETINGS_LINK=https://meetings.hubspot.com/cole-straughn
+```
+
+**Category 10b: HubSpot Enrollment Gate (6 variables)**
+```bash
+# Gate mode: off = queue does nothing | log = reads/logs, zero writes | on = full gate
+# Start with log; switch to on after first successful log-mode run confirmed
+HS_GATE_MODE=log
+# Pause: anything except false/0/no/(empty) pauses. Set true if you need to stop enrollment immediately.
+HS_ENROLL_PAUSE=false
+# Per-run release cap. Falls back to 10 if invalid.
+HS_GATE_RUN_MAX=50
+# Circuit breaker — ready contacts only (not in_workflow). Falls back to 100.
+HS_GATE_BREAKER_READY_MAX=100
+# Property internal name — CANNOT BE CHANGED after creation
+HS_ENROLL_STATUS_PROP=signal_enroll_status
+```
+
+**Category 11: AudienceLab API (4 variables)**
+```bash
+AUDIENCELAB_API_KEY=your_audiencelab_api_key
+AUDIENCELAB_PIXEL_URL=https://api.audiencelab.io/segments/pixel
+AUDIENCELAB_INTENT_URL=https://api.audiencelab.io/segments/leads
+AUDIENCELAB_AIRTABLE_BASE_ID=appXXXXXXXXXXXXXX
+```
 
 ### Cron Schedule Configuration
 
-**Expression:** `0 5 * * *`
+**1. Main Pipeline Cron (Signal Ingestion & Processing):**
+- **Expression:** `40 6 * * 1,3,4`
+- **Breakdown:** 6:40 AM EST on Monday, Wednesday, and Thursday
+- **Timezone:** America/New_York
+- **Timeout Protection:** Protected by 90-minute maximum runtime (`PIPELINE_TIMEOUT_MS = 5400000`)
 
-**Breakdown:**
-- Minute: `0` (top of the hour, 0-59)
-- Hour: `5` (5 AM, 0-23)
-- Day of Month: `*` (every day, 1-31)
-- Month: `*` (every month, 1-12)
-- Day of Week: `*` (every day of week, 0-6, 0=Sunday)
+**2. HubSpot Batch Push Cron (CRM Outreach Engine):**
+- **Expression:** `0 8 * * 2,3,4`
+- **Breakdown:** 8:00 AM EST on Tuesday, Wednesday, and Thursday
+- **Timezone:** America/New_York
+- **Execution:** Pushes up to 20 unpushed records detected in the previous 3 days
 
-**Timezone:** America/New_York (EST/EDT with automatic DST handling)
-
-**Frequency:** Once per day, every day
-
-**Execution Time:** 5:00 AM EST (or 5:00 AM EDT during daylight saving time)
-
-**Implementation:**
+**Implementation (`main.js`):**
 ```javascript
-const cron = require('node-cron');
+import cron from 'node-cron';
 
-// Schedule task
-cron.schedule('0 5 * * *', async () => {
-  console.log(`[${new Date().toISOString()}] Cron triggered: Starting daily signal monitoring run`);
-  await runAllWorkflows();
+// 1. Pipeline Cron (Mon/Wed/Thu 6:40 AM EST)
+const pipelineCron = process.env.CRON_SCHEDULE || '40 6 * * 1,3,4';
+cron.schedule(pipelineCron, async () => {
+  console.log(`[${new Date().toISOString()}] Cron triggered: Starting signal monitoring run`);
+  await runPipelineWithTimeout();
 }, {
   timezone: "America/New_York"
 });
 
-console.log('[Cron] Scheduled to run daily at 5:00 AM EST');
-console.log('[Cron] Waiting for next trigger...');
+// 2. HubSpot Auto-Push Cron (Tue/Wed/Thu 8:00 AM EST)
+const hubspotPushCron = process.env.HUBSPOT_PUSH_CRON || '0 8 * * 2,3,4';
+cron.schedule(hubspotPushCron, async () => {
+  console.log(`[${new Date().toISOString()}] Cron triggered: Starting scheduled HubSpot push`);
+  await pushPendingSignals();
+}, {
+  timezone: "America/New_York"
+});
 ```
 
 **Manual Trigger (for testing only):**
@@ -2702,9 +3057,9 @@ app.listen(PORT, () => {
 
 This document defines EXACTLY what will be built for Starfish Signal Monitor Pilot.
 
-**Last Updated:** June 15, 2026  
-**Version:** 1.5.0 (Pilot -- Phase 1 Complete + Post-Pilot Bug Fixes)  
-**Status:** System built, Railway deployment ready. All 8 workflows + Google Sheets sync + AudienceLab operational.
+**Last Updated:** November 5, 2026  
+**Version:** 1.9.0 (HubSpot Enrollment Gate + IPO/SEC EDGAR + Competitive Arena + ESM Conversion)  
+**Status:** System fully live on Railway. All workflows + Google Sheets sync + AudienceLab + full HubSpot 10-touch Claude email pipeline + HubSpot Enrollment Gate (log mode) + comprehensive maintenance scripts operational.
 
 **Phase 1 complete (as of May 29, 2026):**
 - All 8 workflows built and tested (1: fetch, 2: filter, 3: deduplicate, 3b: PDL verify, 4: save to Airtable, 4b: sync to Sheets, 5: send email, 6: Telegram monitoring)
@@ -2744,92 +3099,174 @@ This document defines EXACTLY what will be built for Starfish Signal Monitor Pil
 - **`backfill_to_sheets.js`** — One-time utility to rewrite all Google Sheet rows from Airtable from scratch (clears rows 5+, never touches dashboard header rows 1–4). Supports `--dry-run` and `--date YYYY-MM-DD` flags. Use when Sheets is out of sync after a bulk Airtable import.
 - **`get_refresh_token.js`** — One-time utility to regenerate a Google OAuth2 refresh token. Run when `invalid_grant` error appears on Sheets writes. Spins up a local server on port 3000, prints an auth URL, captures the redirect, and prints the new token to copy into `.env`.
 
+**Full build additions (as of July–August 2026):**
+- **React Dashboard** — Full operational signal dashboard (see Part 2). Deployed on Vercel. All 6 pages live: `/`, `/login`, `/reset-password`, `/signals`, `/signals/:id`, `/add-contact`.
+- **HubSpot CRM Integration** — Full 10-touch Claude email generation pipeline, A/B testing, sequence enrollment, throttle queue. Both Starfish and Claude groups operational.
+- **BSI Broadcast Model** — One Airtable record per executive, staggered by `send_day` 1–5 (CMO→CEO→COO→Director→Head of Comms). Universal broadcast search runs across ALL signal types.
+- **Prompt Caching** — Two-breakpoint caching on MASTER_PROMPT + SIGNAL_BLOCKS reduces API cost ~80% per email generation batch.
+- **7 signal types** — Added Funding to the core signal pipeline.
+- **Email sequence lengths** — Website Visitor: 9 touches. All other types: 10 touches.
+- **`scripts/` maintenance directory** — 30+ utility scripts for auditing, backfilling, fixing, and re-enriching records.
+
+**Email pipeline enforcement additions (as of October 2026):**
+- **Three-layer sign-off enforcement** — MASTER_PROMPT instruction + `generateClaudeEmails.js` programmatic guard + `substituteTokens()` guard in all 6 files. Strips hallucinated sender names after "Best,".
+- **`{{sender.firstname}}` removed** — Permanently stripped from all `substituteTokens()` calls. Never generated by Claude.
+- **`getSenderConfig` fallback** — Changed from `meetingLink: ''` to `meetingLink: null` in 3 backfill scripts to prevent `href=""` broken anchors when no sender is resolved.
+- **Permanent Claude-group routing** — BSI→Cole (never alternates), News/Press→Andrew (never alternates). Backfill scripts use local `getSenderConfig()` — never call `getSequenceRoute()`.
+- **`zack@starfishbci.com`** — Added to SENDER_CONFIGS for dedicated BCI sequences.
+- **Rebrand sequence IDs locked** — Starfish: `310220684`, Claude: `310704131`.
+- **`fix_sender_signoff.js`** — Retroactively cleaned 685 contacts of baked-in sender names.
+- **`fix_meeting_links.js`** — Fixed 326 contacts (873 wrong links, 71 missing links) for BSI/News/Press groups.
+- **`generate_email_subjects_only.js`** — Generated subject lines for 716 contacts.
+
+**HubSpot Enrollment Gate + new signal types (as of November 2026):**
+- **HubSpot Enrollment Gate** — `hubspot/hsHttp.js` + `hubspot/enrollmentGate.js` added. Gate guards every contact before any property write. Startup check, circuit breaker, per-run cap, check-before-write. `HS_GATE_MODE=log` (safe; switch to `on` after first confirmed run). `enrollmentQueue.js` updated to call gate.
+- **`signal_enroll_status` HubSpot property** — 6-value dropdown: `ready`, `in_workflow`, `enrolled`, `no_route`, `legacy`, `skip`. Created in portal 51558018.
+- **Backfill completed** — Pre-Oct-22 signal contacts stamped `legacy` (4,700+). Oct 22–Nov 5 contacts (257) stamped `ready` and sitting in HubSpot waiting for workflow to be turned on.
+- **IPO / SEC EDGAR signal type** — 8th signal source. `data/sec_edgar.js` fetches from SEC EDGAR EFTS; `data/sec_classifier.js` classifies IPO filings via Claude Haiku with prompt caching. Added to `workflow_1_fetch_signals.js` as sequential 8th source after the 7-source parallel fetch. Routing: Andrew is sender for both Starfish and Claude groups. Env: `IPO_STARFISH_SEQ_ID`, `IPO_CLAUDE_SEQ_ID` (values pending — Cole/Zack to create sequences).
+- **Competitive Arena signal type (infrastructure)** — Detection code at `data/competitive_arena_detector.js`. Routing added to `sequenceRouting.js` (Cole only). Env: `COMPETITIVE_ARENA_STARFISH_SEQ_ID`, `COMPETITIVE_ARENA_CLAUDE_SEQ_ID` (real IDs pending). Detection logic blocked pending Zack/Cole definition of what "Competitive Arena" means in an SEC filing.
+- **PE Acquisitions** — `data/pe_firms.js` reference data added. Full signal type build pending (next prompt after Competitive Arena manual steps are complete).
+- **ESM conversion** — All `.cjs` files converted to `.js` ESM modules. Project is fully `"type": "module"`. `.cjs` stubs replaced with error-throwing files. `TELEGRAM_DISABLED=true` guard added to `enrollmentGate.js` to prevent test suites from firing real Telegram alerts.
+- **SEC Run Log Airtable table** — PENDING: separate table must be created in the same base before SEC EDGAR goes live. Columns: Last Run Date, Filings Fetched, Errors. Table ID must be set in `AIRTABLE_SEC_RUN_LOG_TABLE_ID`.
+
 **Not in Phase 1 scope (future full build):**
-- React dashboard
-- HubSpot CRM integration
-- DesignRush email parser
-
-**Remaining Next Steps:**
-1. Railway deployment (cron scheduling + hosting)
-2. Monitor 3 consecutive automatic runs at 5 AM EST
-3. Switch EMAIL_TO_PRODUCTION to client emails if not already done
-4. Handoff package and payment
-5. Full build consideration ($6,500) if pilot successful
+- DesignRush email parser (still not built)
 
 ---
 
 ---
 
-# Part 2: Starfish Signal Dashboard (MVP)
+# Part 2: Starfish Signal Dashboard (Production / Live)
 
-This section defines the React dashboard built on top of the existing signal monitor. The signal monitor (Part 1) is already built and running on Railway — this dashboard is read-only from its perspective.
+This section defines the React dashboard built on top of the signal monitor. The signal monitor (Part 1) writes signals to Airtable on Railway — this dashboard provides the operational command center for review, qualification, enrichment, manual contact ingestion, and CRM synchronization.
 
-**Project:** Starfish Signal Dashboard (MVP)
+**Project:** Starfish Signal Dashboard
 **Client:** Starfish Co. (David Kessler, Zack Kessler, Andrew Bell, Cole Straughn)
 **Developer:** Gideon Awotuyi
-**Branch:** `react-dashboard`
-**Purpose:** A React web dashboard so David, Zack, Andrew, and Cole can review AI-detected intent signals, manage their outreach status, and push contacts to HubSpot — all in one place.
+**Branch:** `react-dashboard` / `main`
+**Purpose:** A React web dashboard so David, Zack, Andrew, and Cole can review AI-detected intent signals across all 7 signal types, manage their outreach status, inspect Claude email drafts, perform inline field editing, manage manual contact ingestion, and push individual contacts or companies to HubSpot — all in one centralized interface.
 
 ---
 
 ## 1. What the App Does and Who Uses It
 
-The Starfish Signal Monitor detects companies that may need Starfish's branding services — based on job changes, M&A activity, press releases, website visits, and brand strategy intent. It saves those signals to a Supabase database every morning at 5 AM EST.
+The Starfish Signal Monitor detects companies that may need Starfish's branding services — based on job changes, M&A activity, funding events, rebrands, press releases, website visits, and brand strategy intent across 6 external data sources. It saves those signals to an **Airtable database** on the production pipeline schedule (Mondays, Wednesdays, and Thursdays at 6:40 AM EST; cron `40 6 * * 1,3,4`).
 
-This dashboard is the front door to that data. It is used by four people:
+This dashboard is the front door to that data. It is used by four team members:
 
-- **Andrew Bell** — handles outreach. Reviews signals daily, updates status, and pushes contacts to HubSpot.
-- **Cole Straughn** — handles outreach. Reviews signals daily, updates status, and pushes contacts to HubSpot.
-- **David Kessler** — reviews signal quality and monitors what's coming in.
-- **Zack Kessler** — reviews signal quality and monitors what's coming in.
+- **Andrew Bell** — Outreach Director. Reviews signals daily, updates outreach status, edits contact data, and triggers HubSpot sequence pushes.
+- **Cole Straughn** — Outreach Director. Reviews signals daily, updates outreach status, edits contact data, and triggers HubSpot sequence pushes.
+- **David Kessler** — Co-founder. Reviews signal quality, monitors inbound volume, and evaluates Claude messaging.
+- **Zack Kessler** — Co-founder. Reviews signal quality, monitors inbound volume, and evaluates Claude messaging.
 
-All four log in with email + password via Supabase Auth. No role-based access in MVP.
+All four log in with email + password via Supabase Auth.
 
-**The dashboard does NOT generate signals.** It only reads, displays, and manages signals that the Railway signal monitor has already saved to Supabase.
+**The dashboard does NOT generate signals.** It reads, displays, enriches, and manages signals that the Railway signal monitor pipeline has saved to Airtable. It also supports manual contact creation and direct CRM sync.
 
 ---
 
 ## 2. Dashboard Workflows
 
-### Workflow 1: Login
+### Workflow 1: Login & Session Management
 - User visits `/login`
 - Enters email + password
 - Supabase Auth validates credentials (`signInWithPassword()`)
 - On success → redirect to `/signals`
-- On failure → show inline error: "Invalid email or password"
-- Session persisted in localStorage by `@supabase/supabase-js` — user stays logged in on refresh
-- No sign-up flow. No forgot password. Accounts created manually by Gideon in Supabase dashboard.
+- On failure → shows inline user-friendly error message (mapped from Supabase errors, never raw technical strings)
+- Session persisted in localStorage by `@supabase/supabase-js` — user stays logged in across page refreshes
+- Users receiving password recovery emails from Supabase Auth are intercepted by `RecoveryRedirect` in `App.jsx` and seamlessly routed to `/reset-password`
+- Already-logged-in users visiting `/login` are automatically redirected to `/signals`
 
-### Workflow 2: View Signals Table
-- User lands on `/signals` (protected — redirect to `/login` if not authenticated)
-- React calls `GET /api/signals` on mount → Express queries Supabase `signals` table using service-role key
-- Table columns: Company Name, Signal Type badge, Priority badge, Contact Name + Title, Date Detected, Status chip, HubSpot Push button
-- Stats Bar at top: total signals today, HIGH count, MEDIUM count, LOW count
-- Filters: Signal Type multi-select, Priority multi-select — client-side, no new API call
-- Sort: Date Detected (default: newest first) or Priority (HIGH → MEDIUM → LOW) — client-side
-- Click any row → navigate to `/signals/:id`
+### Workflow 2: View Signals Table (Main View)
+- User lands on `/signals` (protected — unauthenticated users redirected to `/login`)
+- React calls `GET /api/signals` on mount → Express queries Airtable `Signals` table (with in-memory 5-minute caching and background cache warming on server boot)
+- Table columns:
+  - **Company Name** (with data pills for revenue, funding stage, and industry)
+  - **Signal Type badge** (color-coded per signal type across all 7 types)
+  - **Priority badge** (🔴 HIGH, 🟡 MEDIUM, ⚪ LOW)
+  - **Contact Name + Title** (parsed from `contact_info` block)
+  - **Date Detected** (formatted Eastern Time date)
+  - **Status chip** (`New`, `In Progress`, `Contacted`, `Won`, `Not a Fit`)
+  - **HubSpot Push button** (Push to HubSpot / Pushing... / Pushed ✓)
+- **Stats Bar** at top: shows today's total signals, HIGH count, MEDIUM count, and LOW count (based on `date_detected` matching today Eastern Time; updates with full dataset counts)
+- **Filters**: Signal Type multi-select and Priority multi-select — filtered client-side instantly without extra network calls
+- **Sort**: Date Detected (default: newest first) or Priority (HIGH → MEDIUM → LOW) — client-side
+- Click any row → navigates to `/signals/:id`
+- Loading state: animated skeleton rows
+- Empty state: clean, branded illustration when filters yield no matches
 
-### Workflow 3: View Signal Detail
-- User clicks a row → navigates to `/signals/:id`
-- React calls `GET /api/signals/:id` → Express returns full signal record from Supabase
-- Displays: Company Name, Industry, Revenue (formatted), Employee Count, Signal Type, trigger details, Contact Name, Title, Email (clickable mailto), LinkedIn URL (new tab), Claude Brief, Contact Approach, Source URL
-- BSI signals only: table of all broadcast contacts with Send Day (1–5) column
-- Back button → returns to `/signals`
+### Workflow 3: View Signal Detail & Inline Editing
+- User clicks a table row → navigates to `/signals/:id`
+- React calls `GET /api/signals/:id` → Express returns full signal record from Airtable
+- **Validation Status Banner**:
+  - React calls `GET /api/signals/:id/validate` on mount
+  - Inspects whether signal is missing critical fields needed for HubSpot push (verified email, company name, valid industry, acquired company for M&A, sector for Funding)
+  - If invalid, displays a prominent amber warning banner detailing missing requirements and offering one-click inline fix tools
+- **Inline Field Editing**:
+  - Reps can edit missing or placeholder data directly without leaving the page:
+    - `Industry` (calls `PATCH /api/signals/:id/field`)
+    - `Acquired Company` (calls `PATCH /api/signals/:id/acquired-company`)
+    - `Acquired Company Industry` (calls `PATCH /api/signals/:id/field`)
+  - Server validates against strict allowlist (`['industry', 'acquired_company', 'acquired_company_industry']`) to prevent unauthorized field mutation
+  - Instant optimistic UI update with server persistence confirmation
+- **Manual Contact Editor / Inline Add Contact Form**:
+  - If a signal has no contact info, renders an inline `AddContactForm`
+  - Reps can add Name, Title, Email, LinkedIn URL, and Acquired Company
+  - Calls `PATCH /api/signals/:id/contact` and updates Airtable `Contact Info` block in pipeline format
+- **Universal Broadcast Contacts Table**:
+  - Displays sibling broadcast contacts scheduled across Send Days 1–5
+  - Columns: Send Day (`Day 1` ... `Day 5`), Contact Name, Job Title, Verified Email (clickable `mailto:`), LinkedIn URL
+  - **Individual Push Action**: Each contact row features an independent "Push Contact" button calling `POST /api/signals/:id/push-contact`, allowing reps to selectively push specific executives without pushing all contacts at once
+- **Layout & Intelligence Content**:
+  - Left column: Company header (name, badges, revenue, funding, detected date), signal trigger details box, Claude brief ("AI Analysis" with teal accent), contact approach, source URL ("View Source →"), Airtable metadata grid
+  - Right column: Primary contact card, Status dropdown, HubSpot push button, broadcast contacts table
+- Back button: `navigate(-1)` to preserve active table filters and scroll position
 
 ### Workflow 4: Update Signal Status
-- User changes status dropdown (on table row or detail view)
-- Options: `New` → `In Progress` → `Contacted` → `Won` → `Not a Fit`
-- Immediate optimistic UI update + `PATCH /api/signals/:id/status` call in background
-- On success: "Saved ✓" inline for 2 seconds
-- On failure: reverts dropdown to previous value + shows inline error
+- User changes status dropdown on Signals Table row or Signal Detail view
+- Allowed statuses: `New` → `In Progress` → `Contacted` → `Won` → `Not a Fit`
+- Immediate optimistic UI update + background call to `PATCH /api/signals/:id/status`
+- On success: "Saved ✓" confirmation appears for 2 seconds
+- On failure: reverts dropdown to previous value and displays inline error
 
 ### Workflow 5: Push Signal to HubSpot
-- User clicks "Push to HubSpot" → button shows "Pushing..." and disables
-- React calls `POST /api/signals/:id/push-to-hubspot`
-- Express calls HubSpot Contacts API using the signal's email as the deduplication key
-- On success (200 or 409): Express sets `hubspot_pushed = true` in Supabase → button shows "Pushed to HubSpot ✓" permanently grayed out
-- On failure: Express returns 500 → button re-enables + shows "HubSpot push failed. Try again."
-- Signal can only be pushed once. Button permanently disabled after first successful push.
+- User clicks "Push to HubSpot" on Table or Detail view
+- Pre-flight validation executes
+- Button transitions to "Pushing..." state and disables to prevent duplicate submissions
+- Calls `POST /api/signals/:id/push-to-hubspot`
+- Express executes centralized `pushSignalToHubSpot()` engine:
+  - Dedupes contact via HubSpot Search API
+  - Ingests or updates Contact record with 13 custom Starfish properties (`signal_data`, `signal_priority`, `hubspot_pushed_date`, `website`, `signal_brief`, `company_industry`, `acquired_company`, etc.)
+  - Associates Contact with Company object
+  - Sets `HubSpot Pushed = true` in Airtable
+- On success (200/201 or 409 already exists): button permanently changes to "Pushed to HubSpot ✓" (green) and is permanently disabled
+- On failure: displays actionable error banner and re-enables button for retry
+
+### Workflow 6: Manual Contact Creation (`/add-contact`)
+- Standalone manual contact ingestion interface accessible via sidebar nav link
+- Allows reps to manually enter high-priority executive contacts discovered via LinkedIn, networking, or inbound channels
+- Form fields:
+  - First Name, Last Name, Job Title
+  - Corporate Email Address (validated against regex and corporate domain rules)
+  - LinkedIn URL
+  - Company Name, Company Website
+  - Industry, Signal Type (all 7 types supported), Priority (`HIGH`, `MEDIUM`, `LOW`)
+  - Notes / Signal Details (up to 2,000 characters)
+  - Acquired Company (mandatory if signal type is `M&A Activity`)
+- Validation:
+  - Client-side checks: complete names (`isNameComplete`), corporate email validation (`isEmailDomainValid` rejects `@gmail.com`, `@yahoo.com`, etc.)
+  - Server-side validation: complete field verification in `POST /api/contacts/add`
+- Persistence & CRM Sync:
+  - Step 1: Creates record directly in Airtable `Signals` table with Title Case keys
+  - Step 2: Automatically pushes contact to HubSpot CRM via Search + Create/Update API, sets custom signal properties, marks Airtable record `HubSpot Pushed = true`, and returns clickable `hubspotContactUrl` (`https://app.hubspot.com/contacts/51558018/contact/...`)
+
+### Workflow 7: Password Recovery (`/reset-password`)
+- Dedicated standalone view for user password recovery
+- Intercepts Supabase Auth recovery token from URL fragment (`#access_token=...&type=recovery`) via `RecoveryRedirect` in `App.jsx`
+- Validates password strength (minimum 6 characters) and match confirmation
+- Calls `supabase.auth.updateUser({ password })`
+- On success: displays green confirmation and redirects user to `/login`
+- On failure: displays actionable error message
 
 ---
 
@@ -2837,32 +3274,39 @@ All four log in with email + password via Supabase Auth. No role-based access in
 
 | Tool | Role |
 |------|------|
-| React (Vite) | Frontend SPA — all pages the user sees |
-| React Router v6 | Client-side routing between pages |
-| Axios | HTTP calls from React to Express API |
-| Node.js + Express | Backend API — reads Airtable, calls HubSpot |
-| Airtable | **Primary data store** — all 1,000+ signals live here. Express reads/writes via the official `airtable` SDK. React NEVER talks to Airtable directly. |
-| Supabase Auth | **Auth only** — email + password login, session persistence via `@supabase/supabase-js`. No signal data stored in Supabase. |
-| HubSpot Private App | Receives pushed contacts via REST API (`HUBSPOT_TOKEN`) |
-| Vercel | Hosts the React frontend |
-| Railway | Hosts the Express backend (same project as signal monitor) |
+| React 18 (Vite) | Frontend Single Page Application — high-performance component architecture |
+| React Router v6 | Client-side routing between public, authenticated, and recovery pages |
+| Axios | HTTP client for Express backend communication (`withCredentials: true`, CSRF header) |
+| Node.js + Express | Backend API server — queries Airtable, executes HubSpot CRM pushes, handles contact creation |
+| Airtable | **Primary data store** — base `appqr1HuoCv37loST`, table `tblYDV2IQ6dsPnmfI`. Express reads/writes via official `airtable` SDK. React NEVER talks to Airtable directly. |
+| Supabase Auth | **Authentication only** — email + password login, session persistence in localStorage, password recovery tokens. No signal data stored in Supabase. |
+| HubSpot Private App | Receives pushed contacts via REST API (`HUBSPOT_TOKEN` / `HUBSPOT_PRIVATE_APP_TOKEN`) with 13 custom properties |
+| Compression (Gzip) | Express middleware compressing JSON responses by 85–90% (shrinks 6MB payload to ~500KB) |
+| Express Rate Limit | API rate limiter enforcing 120 requests per minute per IP |
+| Error Boundary | React error boundary wrapping router tree to catch unhandled rendering exceptions gracefully |
+| Vercel | Production hosting for React frontend SPA |
+| Railway | Production hosting for Express backend API (monorepo root alongside signal monitor pipeline) |
 
-> **Critical architecture note:** Signal data lives in **Airtable**, NOT Supabase. Supabase is used exclusively for authentication. This was discovered during Phase 11 build when it was confirmed all 1,000+ signals were already in Airtable from the signal monitor pipeline. The original spec assumed Supabase as the data store — that assumption is wrong. Any reference to "Supabase signals table" in this document means Airtable.
+> **Critical architecture note:** Signal data lives in **Airtable**, NOT Supabase. Supabase is used exclusively for authentication. This was confirmed during Phase 11 build when all 1,000+ signals were already in Airtable from the signal monitor pipeline. The Express server communicates directly with Airtable using `AIRTABLE_API_KEY`.
 
 ---
 
 ## 4. Pages and Routes
 
-| Route | Page | File | Auth Required |
-|-------|------|------|---------------|
-| `/` | Landing page (public home) | `src/pages/Home.jsx` | No |
-| `/login` | Premium login (two-column) | `src/pages/Login.jsx` | No — redirects to `/signals` if already logged in |
-| `/signals` | Signals Table (main view) | `src/pages/SignalsTable.jsx` | Yes |
-| `/signals/:id` | Signal Detail View | `src/pages/SignalDetail.jsx` | Yes |
+| Route | Page | File | Auth Required | Purpose |
+|-------|------|------|---------------|---------|
+| `/` | Landing page | `src/pages/Home.jsx` | No | Public marketing landing page with brand hero, signal types showcase, and how it works |
+| `/login` | Login page | `src/pages/Login.jsx` | No | Premium two-column login form with password show/hide and auto-redirect if session active |
+| `/reset-password` | Password recovery | `src/pages/ResetPassword.jsx` | No | Standalone password update page intercepting Supabase Auth recovery tokens |
+| `/signals` | Signals table | `src/pages/SignalsTable.jsx` | Yes | Main operational dashboard with real-time stats, multi-select filters, and sorting |
+| `/signals/:id` | Signal detail view | `src/pages/SignalDetail.jsx` | Yes | Comprehensive signal view with validation banner, inline field editing, manual contact form, and broadcast contacts |
+| `/add-contact` | Manual contact creation | `src/pages/AddContact.jsx` | Yes | Manual contact ingestion form with corporate domain checks and instant HubSpot sync |
 
-Any unauthenticated access to `/signals` or `/signals/:id` redirects to `/login`.
-Unknown routes (`*`) redirect to `/`.
-`/login` auto-redirects to `/signals` if a valid session already exists (prevents logged-in users from seeing the login form).
+**Routing Guards & Error Handling:**
+- Any unauthenticated attempt to access `/signals`, `/signals/:id`, or `/add-contact` immediately redirects to `/login`.
+- Wildcard route (`*`) redirects unknown paths to `/`.
+- `RecoveryRedirect` in `App.jsx` listens for hash fragments containing `type=recovery` or `access_token` and automatically redirects to `/reset-password`.
+- Root application wrapped in `<ErrorBoundary>` to catch runtime errors and offer one-click app reload without white-screen crashes.
 
 ---
 
@@ -2870,166 +3314,200 @@ Unknown routes (`*`) redirect to `/`.
 
 ### Airtable Table: `Signals` (base `appqr1HuoCv37loST`, table `tblYDV2IQ6dsPnmfI`)
 
-Written by the Railway signal monitor. Dashboard reads all fields and writes `Status` and `HubSpot Pushed`. All field names in Airtable use Title Case — the Express `mapRecord()` function converts them to snake_case for the React frontend.
+The Airtable `Signals` table serves as the single source of truth for all pipeline signals and dashboard modifications. Fields use Title Case in Airtable and are mapped to snake_case by `server/lib/airtable.js` `mapRecord()`.
 
-| Airtable Field (Title Case) | JS key (snake_case) | Type | Notes |
-|----------------------------|---------------------|------|-------|
-| `Company Name` | `company_name` | text | Display name |
-| `Signal Type` | `signal_type` | text | `Job Change`, `M&A Activity`, `Brand Strategy Intent`, `Website Visitor`, `News/Press`, `Rebrand` |
-| `Signal Details` | `signal_details` | text | What triggered the signal |
-| `Contact Info` | `contact_info` | text | Freeform multi-line block: name, title, email, LinkedIn URL. Parsed client-side by `parseContactInfo()` |
-| `Company Revenue` | `company_revenue` | number | Annual revenue in USD (formatted as `$250M` or `$1.2B` in the UI) |
-| `Company Funding Stage` | `company_funding_stage` | text | e.g. `Series A`, `Series B` |
-| `Industry` | `industry` | text | Company's primary industry |
-| `Date Detected` | `date_detected` | date | YYYY-MM-DD, Eastern Time |
-| `Priority` | `priority` | text | `HIGH`, `MEDIUM`, `LOW` |
-| `Brief` | `brief` | text | Claude-generated explanation of why it matters to Starfish |
-| `Contact Approach` | `contact_approach` | text | Claude-generated suggested outreach strategy |
-| `Source URL` | `source_url` | text | Link to article, LinkedIn, or press release |
-| `Status` | `status` | text | `New`, `In Progress`, `Contacted`, `Won`, `Not a Fit`. Default: `New` ← **dashboard writes this** |
-| `HubSpot Pushed` | `hubspot_pushed` | boolean | Default: `false` ← **dashboard writes this after successful push** |
-| `Send Day` | `send_day` | number | BSI signals only: 1–5 (which day of the broadcast sequence this contact is scheduled for) |
-| `Created At` | `created_at` | datetime | Auto-set by Airtable |
-| (record ID) | `id` | string | Airtable record ID (e.g. `recXXXXXXXXXXX`) — used as the signal ID in all API routes |
+| Airtable Field (Title Case) | JS Key (snake_case) | Type | Description |
+|-----------------------------|---------------------|------|-------------|
+| `Company Name` | `company_name` | Single line text | Company display name |
+| `Signal Type` | `signal_type` | Single select | `Job Change`, `M&A Activity`, `Brand Strategy Intent`, `Website Visitor`, `News/Press`, `Rebrand`, `Funding` |
+| `Signal Details` | `signal_details` | Long text | Narrative details of triggering event |
+| `Contact Info` | `contact_info` | Long text | Formatted multi-line text block (Name, Title, Email, LinkedIn). Parsed by `parseContactInfo()` |
+| `Company Revenue` | `company_revenue` | Number | Annual revenue in USD (formatted as `$250M`, `$1.2B` in UI) |
+| `Company Funding Stage` | `company_funding_stage` | Single line text | e.g. `Series A`, `Series B`, `Seed`, `Debt Financing` |
+| `Industry` | `industry` | Single line text | Company's primary industry (inline editable via dashboard) |
+| `Date Detected` | `date_detected` | Date | YYYY-MM-DD, Eastern Time |
+| `Priority` | `priority` | Single select | `HIGH`, `MEDIUM`, `LOW` |
+| `Brief` | `brief` | Long text | Claude-generated analysis of why signal matters to Starfish |
+| `Contact Approach` | `contact_approach` | Long text | Suggested outreach angle and timing strategy |
+| `Source URL` | `source_url` | URL | Link to original news article, press release, or LinkedIn post |
+| `Status` | `status` | Single select | `New`, `In Progress`, `Contacted`, `Won`, `Not a Fit` (dashboard writes this) |
+| `HubSpot Pushed` | `hubspot_pushed` | Checkbox | `true` when pushed to HubSpot CRM |
+| `Send Day` | `send_day` | Number | Broadcast sequence scheduling (Days 1–5) |
+| `Created At` | `created_at` | Created time | System creation timestamp |
+| `Acquired Company` | `acquired_company` | Single line text | Acquired company name for M&A signals (inline editable) |
+| `Acquired Company Industry` | `acquired_company_industry` | Single line text | Acquired entity industry sector (inline editable) |
+| `Bespoke` | `bespoke` | Checkbox | Marked `true` for bespoke high-value signals |
+| `Bespoke Reason` | `bespoke_reason` | Single line text | Explanation of bespoke qualification |
+| `Claude Generated` | `claude_generated` | Checkbox | `true` when 7-touch Claude email sequence has been drafted |
+| `Claude Generated At` | `claude_generated_at` | Single line text | ISO timestamp of Claude generation |
+| `AB Test Group` | `ab_test_group` | Single line text | Sequence split: `claude` vs `starfish` |
+| `Proof Clients` | `proof_clients` | Single line text | JSON array or comma-separated list of relevant case studies |
+| `Email 1 Subject` ... `Email 7 Body` | `email_1_subject` ... `email_7_body` | Long text | Multi-touch cold outreach email copy generated by Claude 3.5 Sonnet |
 
-### BSI Broadcast Contacts — Architecture Note
+### Universal Broadcast Contacts Architecture
+Broadcast contacts are scheduled across Send Days 1 through 5. When `GET /api/signals/:id` is called, the server calls `getBSIBroadcastContacts(companyName)`, which retrieves all sibling records for that company across all signal types. Contacts are parsed into structured objects (`{ id, send_day, name, title, email, linkedin }`). The dashboard renders these in an interactive table where each contact can be individually inspected or pushed.
 
-BSI (Brand Strategy Intent) signals do NOT store contacts as a JSON array field. Instead, each BSI contact gets its own **separate Airtable record** with its own `Send Day` (1–5). When `GET /api/signals/:id` is called for a BSI record, the server calls `getBSIBroadcastContacts(companyName)` which fetches all sibling BSI records for the same company and returns them as `bsi_contacts: [{ id, send_day, name, title, email, linkedin }]`. The `contact_info` freeform text is parsed by `parseContactInfo()` server-side to extract these structured fields.
-
-### Supabase (Auth only)
-
-Supabase is used **exclusively for authentication**. No signal data is stored in Supabase.
-
-| What | Detail |
-|------|--------|
-| Project | `ajqhtmksrmbaxdklawrm.supabase.co` |
-| Auth users | david@starfishco.com, zack@starfishco.com, andrew@starfishco.com, cole@starfishco.com |
-| Auth method | `signInWithPassword()` — email + password |
-| Session storage | localStorage (handled automatically by `@supabase/supabase-js`) |
-| Frontend client | Anon key only (`VITE_SUPABASE_ANON_KEY`) |
-| Server client | NOT used — Express uses Airtable SDK, not Supabase service role |
+### Supabase Auth Data Model
+Supabase is used exclusively for identity and authentication.
+- Auth Users: `david@starfishco.com`, `zack@starfishco.com`, `andrew@starfishco.com`, `cole@starfishco.com`
+- Client: Initialized with `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in frontend only
+- Server: Express server has no Supabase dependencies; all data operations target Airtable and HubSpot
 
 ---
 
 ## 6. API Routes (Express Backend)
 
-All routes use Airtable as the data source via `server/lib/airtable.js`.
+The Express backend runs on port 4000 (or `PORT` on Railway) and exposes REST endpoints secured with CORS, rate limiting, and CSRF protection headers.
 
-### `GET /api/signals`
-Returns all signals sorted by `Date Detected` descending. Response: `{ signals: [...] }`.
-Each signal is mapped from Airtable Title Case fields to snake_case JS keys by `mapRecord()`.
+### Security & Optimization Middleware
+- **Compression**: `app.use(compression())` compresses all responses (JSON payload reduced by ~85–90%).
+- **CORS**: Enforces origin matching against `http://localhost:5173` and `FRONTEND_URL` with credentials support.
+- **Rate Limiting**: Restricts requests to 120 calls per minute per IP via `express-rate-limit`.
+- **CSRF Protection**: All `POST` and `PATCH` requests must include the header `X-Requested-With: XMLHttpRequest`.
+- **In-Memory Caching**: `getAllSignals()` and `getBSIBroadcastContacts()` cache records in memory for 5 minutes with a background pruner running every 10 minutes.
 
-### `GET /api/signals/:id`
-Returns a single signal by Airtable record ID. Response: `{ signal: { ...fields, bsi_contacts: [...] } }`.
-For BSI signals, automatically fetches and attaches all sibling BSI contact records as `bsi_contacts`.
-Returns 404 if Airtable throws a "Record not found" error.
+### Endpoint Catalog
 
-### `PATCH /api/signals/:id/status`
-Body: `{ status: "In Progress" }` — validates against 5 allowed values (`New`, `In Progress`, `Contacted`, `Won`, `Not a Fit`), calls `airtable.update(id, { Status: status })`, returns `{ success: true }`.
+#### System Health
+- **`GET /health`**
+  - Returns: `{ status: "ok" }`
 
-### `POST /api/signals/:id/push-to-hubspot`
-- Fetches full signal from Airtable via `getSignalById(id)`
-- Guards against double-push: if `hubspot_pushed === true`, returns 409
-- Parses email from `contact_info` freeform text using `parseContact()` — returns 422 if no email found
-- Calls HubSpot `POST https://api.hubapi.com/crm/v3/objects/contacts` with Bearer token
-- On HubSpot 200 or 201: calls `updateHubspotPushed(id)` → sets `HubSpot Pushed = true` in Airtable → returns `{ message: "...", hubspot_id: "..." }` with status 201
-- On HubSpot 409 (contact already exists): still marks pushed in Airtable, returns 200
-- On HubSpot other error: returns that error status, does NOT mark pushed
-- Requires `HUBSPOT_TOKEN` env var on server — returns 500 if missing
+#### Signals Management (`/api/signals`)
+- **`GET /api/signals`**
+  - Query parameters: `types` (comma-separated), `priorities` (comma-separated), `limit` (max 10,000)
+  - Returns: `{ signals: [...], total: number }`
+  - Utilizes 5-minute cache with instant memory resolution.
+
+- **`GET /api/signals/:id`**
+  - Returns: `{ signal: { ...record, bsi_contacts: [...] } }`
+  - Fetches sibling broadcast contacts automatically. Returns 404 if record ID is invalid or missing.
+
+- **`PATCH /api/signals/:id/status`**
+  - Body: `{ status: "In Progress" }`
+  - Validates status against `['New', 'In Progress', 'Contacted', 'Won', 'Not a Fit']`.
+  - Updates Airtable and returns `{ success: true }`.
+
+- **`PATCH /api/signals/:id/field`**
+  - Body: `{ field: "industry", value: "Software" }`
+  - Validates `id` against `^rec[A-Za-z0-9]{10,17}$`.
+  - Enforces strict field allowlist: `['industry', 'acquired_company', 'acquired_company_industry']`.
+  - Max length: 200 characters.
+  - Returns: `{ success: true }`.
+
+- **`PATCH /api/signals/:id/acquired-company`**
+  - Body: `{ acquired_company: "Acme Corp" }`
+  - Updates acquired company field on M&A signals. Returns `{ success: true, acquired_company: string }`.
+
+- **`PATCH /api/signals/:id/contact`**
+  - Body: `{ name, title, email, linkedin }`
+  - Validates that at least name or email is provided, and checks email regex syntax.
+  - Builds formatted multi-line `Contact Info` text block and writes to Airtable.
+  - Returns: `{ success: true, contact_info: string }`.
+
+#### HubSpot Integration (`/api`)
+- **`GET /api/signals/:id/validate`**
+  - Pre-flight readiness check for HubSpot push.
+  - Validates contact email presence, company name, real industry (rejects missing or "Unknown"), acquired company for M&A signals, and industry sector for Funding signals.
+  - Returns: `{ ready: boolean, missing_fields: string[] }`.
+
+- **`POST /api/signals/:id/push-contact`**
+  - Body: `{ contactEmail, contactName, contactTitle, sendDay, linkedinUrl }`
+  - Pushes a specific broadcast contact from the contacts array to HubSpot.
+  - Resolves rep assignment, custom properties, and sequence routing.
+  - Returns: `{ success: true }`.
+
+- **`POST /api/signals/:id/push-to-hubspot`**
+  - Full signal push endpoint.
+  - Validates signal ID, guards against duplicate push (`hubspot_pushed === true`), extracts contact details, and executes `pushSignalToHubSpot()`.
+  - Sets `HubSpot Pushed = true` in Airtable on success.
+  - Returns: `{ success: true, hubspot_id: string }`.
+
+#### Contact Ingestion (`/api/contacts`)
+- **`POST /api/contacts/add`** (aliased to **`POST /api/contacts/manual`**)
+  - Body: `{ firstName, lastName, email, title, companyName, companyWebsite, industry, signalType, priority, notes, acquiredCompany }`
+  - Server-side validation of all mandatory fields, corporate email domain check, and URL syntax.
+  - Step 1: Saves record to Airtable `Signals` table with Title Case keys.
+  - Step 2: Ingests contact into HubSpot CRM via Search + Create/Update API, sets 13 custom signal properties, marks Airtable record `HubSpot Pushed = true`, and returns direct CRM link (`hubspotContactUrl`).
+  - Returns: `{ success: true, signalId: string, hubspot_id: string, hubspotContactUrl: string, action: "created" | "updated" }`.
 
 ---
 
 ## 7. Dashboard Environment Variables
 
 ### Frontend (`starfish-dashboard/.env`)
-```
+```bash
 VITE_SUPABASE_URL=https://ajqhtmksrmbaxdklawrm.supabase.co
 VITE_SUPABASE_ANON_KEY=sb_publishable_...
 VITE_API_URL=http://localhost:4000
 ```
 
 ### Backend (`starfish-dashboard/server/.env`)
-```
-AIRTABLE_API_KEY=your_airtable_personal_access_token
+```bash
+AIRTABLE_API_KEY=pat...
 AIRTABLE_BASE_ID=appqr1HuoCv37loST
 AIRTABLE_TABLE_NAME=tblYDV2IQ6dsPnmfI
-HUBSPOT_TOKEN=your_hubspot_private_app_token
+HUBSPOT_TOKEN=pat-na1-...
+HUBSPOT_PRIVATE_APP_TOKEN=pat-na1-...
 PORT=4000
+FRONTEND_URL=http://localhost:5173
 ```
 
-**Note:** `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are NOT needed on the Express server — the server talks to Airtable, not Supabase. Supabase credentials only live in the frontend `.env` for Auth.
-
-**Rules:**
-- `VITE_SUPABASE_ANON_KEY` — safe for frontend (public/publishable key for Auth only)
-- `AIRTABLE_API_KEY` — NEVER in frontend. Server only.
-- `HUBSPOT_TOKEN` — NEVER in frontend. Server only.
-- All `VITE_` prefixed vars are bundled into the browser build — never put secrets there.
+**Security Rules:**
+- `VITE_` variables are bundled into client-side JavaScript. Only public, anon keys and URLs belong here.
+- `AIRTABLE_API_KEY` and `HUBSPOT_TOKEN` must NEVER be placed in the frontend bundle or committed to Git.
+- Server validates that required environment variables are set on boot; fails fast with descriptive errors if keys are missing.
 
 ---
 
-## 8. Dashboard Definition of Done
+## 8. Dashboard Definition of Done (Full Implementation Verification)
 
-The MVP is complete when ALL of the following are true:
-
-**Login**
-- [ ] Email + password login works with a real Supabase user account
-- [ ] Invalid credentials show inline error
-- [ ] Session persists across page refresh
-- [ ] Unauthenticated access to `/signals` redirects to `/login`
+**Authentication & Recovery**
+- [x] Email + password login works via Supabase Auth (`signInWithPassword`)
+- [x] Invalid credentials display friendly, non-technical error messages
+- [x] Session persists across browser tabs and page refreshes via localStorage
+- [x] Unauthenticated access to protected routes (`/signals`, `/signals/:id`, `/add-contact`) redirects to `/login`
+- [x] Standalone password recovery view (`/reset-password`) handles token verification and password updates
+- [x] `RecoveryRedirect` intercepts password recovery tokens and routes directly to `/reset-password`
 
 **Signals Table**
-- [ ] All signals load from database on page mount
-- [ ] Company Name, Signal Type badge, Priority badge, Contact Name + Title, Date Detected, Status chip, HubSpot button all display correctly
-- [ ] Signal type badges are color-coded by type
-- [ ] Priority badges show 🔴 HIGH, 🟡 MEDIUM, ⚪ LOW with correct colors
-- [ ] Filter by Signal Type works (multi-select, client-side)
-- [ ] Filter by Priority works (multi-select, client-side)
-- [ ] Sort by Date Detected works (newest first by default)
-- [ ] Sort by Priority works (HIGH → MEDIUM → LOW)
-- [ ] Clicking a row navigates to `/signals/:id`
-- [ ] Loading state shows skeleton rows
-- [ ] Empty state shows "No signals found for the selected filters."
+- [x] All signals load from Airtable via Express API with 5-minute in-memory caching
+- [x] Displays Company Name, Signal Type badge (7 types), Priority badge, Contact Name + Title, Date Detected, Status chip, and HubSpot Push button
+- [x] Multi-select client-side filtering by Signal Type and Priority
+- [x] Client-side sorting by Date Detected (default: newest first) and Priority (HIGH → MEDIUM → LOW)
+- [x] Row click navigates to `/signals/:id` while preserving filter state
+- [x] Animated skeleton loading state and branded empty state illustration
 
 **Stats Bar**
-- [ ] Shows today's total, HIGH, MEDIUM, LOW counts
-- [ ] "Today" based on `date_detected` matching today in Eastern Time
-- [ ] Stats reflect full today dataset regardless of active filters
+- [x] Displays total today, HIGH, MEDIUM, and LOW counts based on Eastern Time
+- [x] Counts reflect full dataset regardless of active UI filters
 
 **Signal Detail View**
-- [ ] All fields display correctly
-- [ ] Email is a clickable `mailto:` link
-- [ ] LinkedIn URL opens in new tab
-- [ ] Source URL opens in new tab as "View Source →"
-- [ ] BSI signals show broadcast contacts table with Send Day column
-- [ ] Non-BSI signals do not show the broadcast contacts section
-- [ ] Back button returns to `/signals`
+- [x] Comprehensive display: company header, data pills, signal trigger box, Claude brief, contact approach, source URL, metadata grid
+- [x] Clickable `mailto:` email link and external LinkedIn link
+- [x] **Validation Status Banner**: calls `GET /api/signals/:id/validate` on mount and warns of missing fields
+- [x] **Inline Field Editing**: allows direct editing of `industry`, `acquired_company`, and `acquired_company_industry` with allowlist enforcement
+- [x] **Manual Contact Form**: inline form to add or replace contact details calling `PATCH /api/signals/:id/contact`
+- [x] **Universal Broadcast Contacts Table**: lists sibling broadcast contacts across Send Days 1–5
+- [x] **Individual Contact Push**: independent push button per broadcast contact calling `POST /api/signals/:id/push-contact`
 
-**Status Management**
-- [ ] Status dropdown works on table view and detail view
-- [ ] Changing status calls API and saves instantly (optimistic update)
-- [ ] "Saved ✓" confirmation appears for 2 seconds
-- [ ] On failure: reverts to previous value + shows error
+**Manual Contact Creation (`/add-contact`)**
+- [x] Standalone page with full validation for executive contact entry
+- [x] Corporate domain validation and name completeness checks
+- [x] Saves record directly to Airtable `Signals` table
+- [x] Automatically pushes contact to HubSpot CRM with custom properties and returns clickable CRM link
 
-**HubSpot Push**
-- [ ] "Push to HubSpot" button on table and detail view
-- [ ] Shows "Pushing..." and disables during call
-- [ ] On success: "Pushed to HubSpot ✓", permanently grayed out
-- [ ] On failure: inline error, button re-enables
-- [ ] Signals with `hubspot_pushed = true` load with button already grayed out
-- [ ] Same signal cannot be pushed twice
+**HubSpot Integration**
+- [x] 1-click push to HubSpot CRM with pre-flight field validation
+- [x] Button states: `Push to HubSpot` → `Pushing...` → `Pushed ✓` | `Retry`
+- [x] Prevents double-pushing; permanently disables button once pushed
+- [x] Handles HubSpot 409 (contact exists) gracefully as a successful update
+- [x] Ingests 13 custom properties and associates Contact with Company
 
-**Design**
-- [ ] All Starfish brand hex codes used as specified in `instructions.md` Part 2
-- [ ] Inter font for UI, JetBrains Mono for data values
-- [ ] Page background `#f5f7f8`, cards/rows `#ffffff`, nav `#004b5c`
-- [ ] No console errors in browser
-- [ ] Responsive down to 1024px minimum
-
-**Deployment**
-- [ ] Frontend deployed to Vercel
-- [ ] Backend running on Railway
-- [ ] All env vars set in Vercel and Railway dashboards
-- [ ] No secrets committed to GitHub
+**Application Resilience & Design**
+- [x] `ErrorBoundary` wraps router tree, catching runtime errors gracefully
+- [x] Starfish brand design system: `#004b5c` deep teal, `#6da3ab` light teal, `#f5f7f8` light background, `#ffffff` card surface
+- [x] Inter font for UI typography and JetBrains Mono for structured data values
+- [x] Fully responsive layout down to mobile screens (< 1024px collapsible sidebar drawer)
 
 ---
 
@@ -3038,104 +3516,149 @@ The MVP is complete when ALL of the following are true:
 ```
 starfish-dashboard/
 ├── index.html                          ← Google Fonts: Inter wght@300;400;500;600;700 + JetBrains Mono
+├── vite.config.js                      ← Vite configuration with React plugin
+├── package.json                        ← Dependencies (@supabase/supabase-js, react-router-dom, axios, etc.)
 ├── src/
 │   ├── pages/
-│   │   ├── Home.jsx                    ← Public landing page (/) — no sidebar
-│   │   ├── Login.jsx                   ← Premium two-column login — no sidebar
-│   │   ├── SignalsTable.jsx            ← Main signals list (/signals) — inside Layout
-│   │   └── SignalDetail.jsx            ← Full detail view (/signals/:id) — inside Layout
+│   │   ├── Home.jsx                    ← Public landing page (/) — brand hero, signal types showcase
+│   │   ├── Login.jsx                   ← Premium two-column login (/login) with password show/hide
+│   │   ├── ResetPassword.jsx           ← Standalone password recovery (/reset-password)
+│   │   ├── SignalsTable.jsx            ← Main signals list (/signals) inside Layout shell
+│   │   ├── SignalDetail.jsx            ← Signal detail view (/signals/:id) with validation banner & inline editing
+│   │   └── AddContact.jsx              ← Manual contact ingestion (/add-contact) with instant HubSpot sync
 │   ├── components/
-│   │   ├── Layout.jsx                  ← Sidebar shell — wraps all authenticated pages
-│   │   ├── StatsBar.jsx                ← Today's signal counts
-│   │   ├── SignalTypeBadge.jsx         ← Colored chip per signal type
-│   │   ├── PriorityBadge.jsx           ← HIGH/MEDIUM/LOW indicator
-│   │   ├── StatusDropdown.jsx          ← New→In Progress→Contacted→Won→Not a Fit
-│   │   ├── HubSpotButton.jsx           ← Push/Pushing.../Pushed ✓ states
-│   │   ├── FilterBar.jsx               ← Signal type + priority multi-select chips
-│   │   └── ProtectedRoute.jsx          ← Redirects unauthenticated users to /login
+│   │   ├── Layout.jsx                  ← Responsive sidebar shell wrapping authenticated pages
+│   │   ├── StatsBar.jsx                ← Today's signal metrics (Total, HIGH, MEDIUM, LOW)
+│   │   ├── SignalTypeBadge.jsx         ← Color-coded chip for all 7 signal types
+│   │   ├── PriorityBadge.jsx           ← 🔴 HIGH, 🟡 MEDIUM, ⚪ LOW priority chips
+│   │   ├── StatusDropdown.jsx          ← New / In Progress / Contacted / Won / Not a Fit dropdown
+│   │   ├── HubSpotButton.jsx           ← Push / Pushing... / Pushed ✓ / Retry button
+│   │   ├── FilterBar.jsx               ← Signal type & priority multi-select filter chips
+│   │   ├── ProtectedRoute.jsx          ← Auth guard redirecting unauthenticated users to /login
+│   │   └── ErrorBoundary.jsx           ← React error boundary catching render exceptions gracefully
 │   ├── lib/
-│   │   ├── supabase.js                 ← Supabase browser client (anon key, Auth only)
-│   │   └── api.js                      ← Axios instance → Express backend
-│   ├── App.jsx                         ← Route definitions
-│   └── main.jsx                        ← Entry point
+│   │   ├── supabase.js                 ← Supabase client (anon key, Auth only)
+│   │   ├── api.js                      ← Axios instance (baseURL Express backend, CSRF headers)
+│   │   └── parseContact.js             ← Contact text block parser extracting structured fields
+│   ├── App.jsx                         ← Router tree, RecoveryRedirect, and ErrorBoundary wrapper
+│   └── main.jsx                        ← Application entry point
 ├── server/
+│   ├── app.js                          ← Express application setup: CORS, gzip compression, rate limiter, CSRF
+│   ├── server.js                       ← Express entry point: port listening & cache warming
 │   ├── routes/
-│   │   ├── signals.js                  ← GET/PATCH signal routes → Airtable
-│   │   └── hubspot.js                  ← POST push-to-hubspot → HubSpot API + Airtable
+│   │   ├── signals.js                  ← GET /api/signals, GET /api/signals/:id, PATCH status/field/contact
+│   │   ├── hubspot.js                  ← GET validate, POST push-contact, POST push-to-hubspot
+│   │   └── contacts.js                 ← POST /api/contacts/add and /manual (Airtable + HubSpot sync)
 │   ├── lib/
-│   │   └── airtable.js                 ← Airtable SDK client: mapRecord, getAllSignals, getSignalById, updateSignalStatus, updateHubspotPushed, getBSIBroadcastContacts, parseContactInfo
-│   └── server.js                       ← Express entry point, CORS, routes
-├── .env                                ← VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, VITE_API_URL
-├── .env.example
-└── server/.env                         ← AIRTABLE_API_KEY, AIRTABLE_BASE_ID, AIRTABLE_TABLE_NAME, HUBSPOT_TOKEN, PORT
+│   │   ├── airtable.js                 ← Airtable SDK client: mapRecord, caching, queries, updates
+│   │   └── parseContact.js             ← Server-side contact parsing utility
+│   ├── package.json                    ← Server dependencies (express, airtable, compression, etc.)
+│   └── .env                            ← Server environment variables (Airtable PAT, HubSpot Token, Port)
+├── .env                                ← Frontend environment variables (Vite Supabase keys, API URL)
+└── .env.example
 ```
 
 ---
 
-## 10. New Pages Built (Phases 14b–14d)
+## 10. Dashboard Pages & Component Specifications
 
 ### Home.jsx — Landing Page (`/`)
+- Public marketing landing page introducing Starfish Signal Intelligence.
+- Fixed 64px top nav (`#004b5c`) with wordmark and "Sign In →" CTA button.
+- Hero section: decorative eyebrow label, 56px headline, subheadline, CTA to `/login`, and 3-stat metric row (6 Data Sources, Mon/Wed/Thu Pipeline, 7 Signal Types).
+- Animated scroll bounce chevron fading out after 100px scroll.
+- Signal Types Grid: 6 cards showcasing signal classifications with `<SignalTypeBadge>` and clear descriptions.
+- How It Works: 4 sequential step cards explaining multi-source detection, Claude enrichment, human review, and HubSpot sequence routing.
+- Branded footer (`#2d2d2d`).
 
-Public-facing marketing page. No auth required. No sidebar.
+### Login.jsx — Premium Two-Column Login (`/login`)
+- Rebuilt two-column layout (40% deep teal left column, 60% off-white right column).
+- Left column: Starfish wordmark, decorative philosophy quote in Inter Light, and agency proof metrics (500+ Brands, 20+ Years, 6 Data Sources).
+- Right column: Clean white authentication card with "Welcome back." greeting.
+- Features:
+  - Enter on email advances focus to password input.
+  - Password input includes inline eye SVG toggle for show/hide with 44px padding-right.
+  - Enter on password submits credentials via `supabase.auth.signInWithPassword()`.
+  - CSS rotating spinner inside button during authentication.
+  - Error messages mapped to human-friendly strings; cleared automatically on next keystroke.
+  - Auto-redirect: logged-in users with active sessions immediately navigate to `/signals`.
 
-**Sections (top to bottom):**
-1. **Fixed top nav** (64px, `#004b5c`) — "STARFISH" wordmark + "SIGNAL INTELLIGENCE" subtitle left, "Sign In →" outlined button right. Navigates to `/login`. Stays fixed on scroll.
-2. **Hero** (full viewport height, `#004b5c`) — decorative label with horizontal rules, 56px headline, subheadline, white CTA button → `/login`, three-stat row (6 Signal Sources / 5 AM EST / 6 Signal Types), animated bounce chevron that fades out after 100px scroll.
-3. **Signal Types section** (`#f5f7f8`) — six cards in 3-col grid (desktop) / 2-col (tablet) / 1-col (mobile), each using `<SignalTypeBadge>` with real descriptions of each signal type.
-4. **How It Works section** (`#004b5c`) — four step cards with `→` arrows between them (desktop), stacked vertically on mobile.
-5. **Footer** (`#2d2d2d`) — "STARFISH" wordmark left, copyright right.
+### ResetPassword.jsx — Password Recovery View (`/reset-password`)
+- Dedicated standalone view for user password recovery.
+- Intercepts Supabase Auth recovery tokens from URL fragment (`#access_token=...&type=recovery`).
+- Validates password length (≥ 6 characters) and match confirmation.
+- Submits update via `supabase.auth.updateUser({ password })`.
+- On success: shows confirmation checkmark and auto-redirects to `/login`.
 
-**Responsive:** All handled via a single `<style>` tag in the component. No Tailwind.
+### AddContact.jsx — Manual Contact Ingestion (`/add-contact`)
+- Accessible to authenticated team members via the sidebar navigation.
+- Ingestion form: First Name, Last Name, Title, Email, LinkedIn URL, Company Name, Website, Industry, Signal Type, Priority, Notes, Acquired Company (mandatory for M&A).
+- Validates corporate email domains (rejects free providers like `@gmail.com`) and complete names.
+- Submits to `POST /api/contacts/add`.
+- Saves to Airtable `Signals` table and automatically creates/updates contact in HubSpot CRM with 13 custom properties.
+- Displays immediate success banner with clickable direct link to HubSpot Contact record (`https://app.hubspot.com/contacts/51558018/contact/...`).
 
-### Layout.jsx — Sidebar Shell (`src/components/Layout.jsx`)
+### SignalsTable.jsx — Operational Table View (`/signals`)
+- Authenticated primary table view rendering all detected intent signals.
+- StatsBar at top displaying today's total signals, HIGH, MEDIUM, and LOW counts.
+- FilterBar providing multi-select toggle chips for Signal Types and Priorities.
+- Table columns: Company, Signal Type, Priority, Contact, Date Detected, Status, HubSpot Push.
+- Client-side sorting and instant multi-filter execution.
+- Skeleton rows during data fetching; clean empty state when no records match.
 
-Wraps all authenticated pages. Renders `<Outlet />` for page content.
+### SignalDetail.jsx — Comprehensive Signal View (`/signals/:id`)
+- Deep-dive view for individual signal review and outreach staging.
+- **Validation Status Banner**: queries `GET /api/signals/:id/validate` on mount. If signal has missing fields, renders an amber alert banner listing all incomplete requirements.
+- **Inline Field Editors**: reps can click "Edit" or "Add" on `Industry`, `Acquired Company`, or `Acquired Company Industry` to update Airtable instantly via `PATCH /api/signals/:id/field` or `PATCH /api/signals/:id/acquired-company`.
+- **Manual Contact Editor**: inline form to add or replace contact information via `PATCH /api/signals/:id/contact`.
+- **Broadcast Contacts Table**: interactive listing of sibling broadcast contacts across Send Days 1–5 with individual "Push Contact" buttons calling `POST /api/signals/:id/push-contact`.
+- Left column: Company profile, signal trigger box, Claude brief ("AI Analysis"), contact approach, source URL, and Airtable metadata grid.
+- Right column: Contact card, Status dropdown, and primary HubSpot push button.
 
-- 240px deep teal sidebar (`#004b5c`) — persistent on desktop, slide-in drawer on mobile (< 1024px)
-- Top: "STARFISH" wordmark (18px bold white) + "Signal Dashboard" subtitle
-- Nav link: "Signals" → `/signals` with active state (white text + `#6da3ab` left border + subtle tint)
-- Bottom: logged-in user email (from `supabase.auth.getUser()`) + Sign Out button
-- Sign Out: calls `supabase.auth.signOut()` → redirects to `/login`
-- Mobile (< 1024px): sidebar collapses to fixed 52px top bar with hamburger icon + slide-in drawer
-
-**App.jsx route structure:**
-```
-/ → Home (public, no Layout)
-/login → Login (public, no Layout)
-/signals → ProtectedRoute → Layout → SignalsTable
-/signals/:id → ProtectedRoute → Layout → SignalDetail
-* → redirect to /
-```
-
-### Login.jsx — Premium Two-Column Login
-
-Complete rebuild of the login page.
-
-**Desktop (≥ 1024px): Two columns**
-- Left (40%, `#004b5c`): "STARFISH" wordmark, decorative quote in Inter Light, three stats (500+ Brands, 20+ Years, 6 Sources)
-- Right (60%, `#f5f7f8`): white card (480px max-width, 48px padding, subtle shadow) with greeting "Welcome back.", form fields, Sign In button
-
-**Mobile (< 1024px):** Left column `display: none`. Right column full-width, card fills screen, "STARFISH" wordmark appears above the card.
-
-**Form features:**
-- Email field → pressing Enter moves focus to password (does NOT submit)
-- Password field → pressing Enter submits the form. Eye-toggle SVG button inside the input (position: absolute) to show/hide password text. Input has `padding-right: 44px`.
-- Error mapping: all Supabase error strings mapped to friendly messages — never shown raw
-- Loading spinner: CSS `@keyframes` rotating circle in the button, "Signing in..." text, button disabled
-- Error cleared on keystroke after a failed attempt
-- Already-logged-in `useEffect` → redirects to `/signals` without rendering the form
+### ErrorBoundary.jsx — Application Protection
+- Class component wrapping the entire React component tree in `App.jsx`.
+- Catches unhandled JavaScript rendering exceptions.
+- Renders a branded fallback screen with "Reload Application" button, preventing full whiteout crashes.
 
 ---
 
-## 11. Supabase Users
+## 11. Supabase Users & Authentication
 
-Three user accounts exist in Supabase Auth for dashboard access:
+Four user accounts are configured in Supabase Auth:
 
-| Name | Email | Notes |
-|------|-------|-------|
-| David Kessler | david@starfishco.com | Co-founder — reviews signals |
-| Zack Kessler | zack@starfishco.com | Co-founder — reviews signals |
-| Andrew Bell | andrew@starfishco.com | Daily outreach |
-| Cole Straughn | cole@starfishco.com | Daily outreach |
+| Name | Email | Role |
+|------|-------|------|
+| David Kessler | david@starfishco.com | Co-founder — reviews signals & Claude messaging |
+| Zack Kessler | zack@starfishco.com | Co-founder — reviews signals & Claude messaging |
+| Andrew Bell | andrew@starfishco.com | Outreach Director — reviews signals & triggers HubSpot push |
+| Cole Straughn | cole@starfishco.com | Outreach Director — reviews signals & triggers HubSpot push |
 
-**To send a password reset:** Supabase Dashboard → Authentication → Users → click the user row → "Send password recovery email". Each user should set their own password before first login.
+**Password Reset Workflow:**
+1. Administrator triggers recovery email via Supabase Dashboard → Authentication → Users → "Send password recovery email".
+2. User clicks email link containing `#access_token=...&type=recovery`.
+3. `RecoveryRedirect` in `App.jsx` intercepts the hash and routes to `/reset-password`.
+4. User enters new password and confirms; `supabase.auth.updateUser()` updates credentials.
+5. User is redirected to `/login` to sign in.
+
+---
+
+## 12. Dashboard Scope (Current State & Future Roadmap)
+
+### Live in Production (v1 Scope Completed)
+- [x] Complete Signals Table with instant client-side filtering (7 signal types, 3 priorities) and sorting
+- [x] Signal Detail view with pre-flight Validation Status Banner
+- [x] Inline field editing for `industry`, `acquired_company`, and `acquired_company_industry`
+- [x] Manual contact editor and inline add contact form on detail view
+- [x] Universal Broadcast Contacts table with individual contact push actions
+- [x] Manual contact creation page (`/add-contact`) with corporate email checks and instant HubSpot sync
+- [x] Dedicated password recovery view (`/reset-password`) and hash redirect handler
+- [x] Global React ErrorBoundary catching runtime exceptions
+- [x] Express backend with Gzip compression (85–90% payload reduction), rate limiting (120 req/min), and CSRF protection
+- [x] Production deployment: React frontend on Vercel, Express backend on Railway
+
+### Future Roadmap (Post-v1 Considerations)
+- **Server-Side Pagination**: Cursor-based Airtable pagination if database exceeds 10,000 active records.
+- **In-Dashboard Email Composer**: Direct editing and regeneration of Claude email drafts within the dashboard UI.
+- **Outreach Performance Analytics**: Webhook integration with HubSpot to display open, click, and reply rates alongside signals.
+- **Self-Serve Team Management**: Administrative user management interface within the dashboard.
+

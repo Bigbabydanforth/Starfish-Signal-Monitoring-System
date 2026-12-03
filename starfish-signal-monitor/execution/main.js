@@ -19,6 +19,15 @@ import { closeBrowser } from './utils/puppeteer_email_finder.js';
 import { resetAllBreakers } from './utils/circuit_breaker.js';
 import { validateRoutingTable } from '../hubspot/sequenceRouting.js';
 import { pushPendingSignals }   from '../hubspot/pushPendingSignals.js';
+import { processEnrollmentQueue } from '../hubspot/enrollmentQueue.js';
+import { readSheetValues }      from '../lib/sheetsClient.js';
+import { parseRows }            from '../lib/sheetRows.js';
+import * as contactsApi         from '../hubspot/contactsApi.js';
+import { runManualImport }      from '../hubspot/manualOutreach.js';
+import { runOoo }               from '../hubspot/oooReenroll.js';
+import { generateMissingEmails } from '../hubspot/generateClaudeEmails.js';
+import { withReturnDates, dropNewest } from '../lib/oooDates.js';
+import { getMode, isEnrollmentPaused, checkCircuitBreaker, runStartupCheck } from '../hubspot/enrollmentGate.js';
 
 // --- Full-run Log File ---
 // Mirrors every console.log/warn/error to .tmp/run_log_YYYYMMDD_HHMMSS.txt
@@ -134,6 +143,73 @@ function cleanupTmpFiles() {
   }
 }
 
+// --- Manual Outreach Sync (runs daily after the signal pipeline) ---
+// Reads the manual outreach Google Sheet and upserts contacts into HubSpot as skip+manual_outreach.
+async function runManualOutreachCron() {
+  const sheetId = process.env.MANUAL_SHEET_ID;
+  const range   = process.env.MANUAL_SHEET_RANGE;
+  if (!sheetId || !range) {
+    console.log('[Manual Outreach] MANUAL_SHEET_ID or MANUAL_SHEET_RANGE not set — skipping');
+    return;
+  }
+  const values = await readSheetValues(sheetId, range);
+  const parsed = parseRows(values, { requireOwner: false });
+  if (parsed.headerProblems.length) {
+    console.error('[Manual Outreach] Sheet problem:', parsed.headerProblems.join('; '));
+    return;
+  }
+  console.log(`[Manual Outreach] Sheet: ${parsed.records.length} usable rows, ${parsed.rejected.length} rejected`);
+  const summary = await runManualImport(parsed.records, contactsApi, { dryRun: false });
+  console.log(`[Manual Outreach] created=${summary.created} updated=${summary.updated} noop=${summary.noop} conflicts=${summary.conflicts} errors=${summary.errors}`);
+  if (summary.flags.length) {
+    for (const f of summary.flags) console.warn(`[Manual Outreach] Flag row ${f.row} ${f.email}: ${f.flag}`);
+  }
+}
+
+// --- OOO Re-enrollment Sync (1st and 15th of each month) ---
+// Finds OOO contacts whose return date has passed, checks emails are intact (Claude group),
+// and sets signal_enroll_status = ready. The gated workflow handles enrollment.
+async function runOooCron() {
+  const sheetId = process.env.OOO_SHEET_ID;
+  const range   = process.env.OOO_SHEET_RANGE;
+  if (!sheetId || !range) {
+    console.log('[OOO] OOO_SHEET_ID or OOO_SHEET_RANGE not set — skipping');
+    return;
+  }
+  const values = await readSheetValues(sheetId, range);
+  const parsed = parseRows(values);
+  if (parsed.headerProblems.length) {
+    console.error('[OOO] Sheet problem:', parsed.headerProblems.join('; '));
+    return;
+  }
+  const toInt = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) && n >= 0 ? n : d; };
+  const noDateMode = String(process.env.OOO_NO_DATE_MODE || 'skip').toLowerCase() === 'first_seen' ? 'first_seen' : 'skip';
+  const dated = withReturnDates(parsed.records);
+  const { kept, dropped } = dropNewest(dated, toInt(process.env.OOO_SKIP_LAST, 10));
+  const mode   = getMode();
+  const paused = isEnrollmentPaused();
+  let breakerBlocked = false;
+  if (mode === 'on' && !paused) {
+    if (!(await runStartupCheck())) {
+      console.error('[OOO] Gate startup check failed — skipping OOO sync');
+      return;
+    }
+    breakerBlocked = (await checkCircuitBreaker()).blocked;
+  }
+  const summary = await runOoo(kept, contactsApi, {
+    dryRun: false, mode, paused, breakerBlocked,
+    bufferDays:     toInt(process.env.OOO_BUFFER_DAYS,         1),
+    maxFollowups:   toInt(process.env.OOO_MAX_REENROLL,         1),
+    dailyMax:       toInt(process.env.OOO_DAILY_MAX,           50),
+    noDateMode,     noDateWaitDays: toInt(process.env.OOO_NO_DATE_WAIT_DAYS, 14),
+    inSequenceProp: contactsApi.IN_SEQUENCE_PROP,
+    abGroupProp:    contactsApi.AB_GROUP_PROP,
+    generateMissingEmails,
+  });
+  console.log(`[OOO] skipped=${dropped.length} released=${summary.released} waiting=${summary.waiting} no_date=${summary.no_date} in_sequence=${summary.in_sequence} blocked=${summary.blocked} not_in_hubspot=${summary.not_in_hubspot} errors=${summary.errors}`);
+  summary.notes.slice(0, 20).forEach((n) => console.log('[OOO]', n));
+}
+
 const app = express();
 let lastRunTimestamp = null;
 let isRunning = false;
@@ -209,6 +285,7 @@ async function runAllWorkflows() {
       allSignals = fetchResult.signals;
       audienceLabPendingCursor = fetchResult.audienceLabPendingCursor;
       pdlPagination = fetchResult.pdlPagination || null;
+      const secRunLogData = fetchResult.secRunLogData || null;
       console.log(`[${new Date().toISOString()}] Workflow 1 complete: ${allSignals.length} raw signals`);
 
       // Workflow 2: Filter + Claude enrichment
@@ -228,7 +305,7 @@ async function runAllWorkflows() {
 
       // Workflow 4: Save to Airtable
       console.log(`\n[${new Date().toISOString()}] --- Workflow 4: Save to Airtable ---`);
-      ({ totalInserted, claudeEmailsGenerated } = await saveToAirtable(deduplicatedSignals));
+      ({ totalInserted, claudeEmailsGenerated } = await saveToAirtable(deduplicatedSignals, secRunLogData));
       console.log(`[${new Date().toISOString()}] Workflow 4 complete: ${totalInserted} records saved`);
 
       // Commit AudienceLab cursor ONLY after Airtable save succeeds.
@@ -268,6 +345,14 @@ async function runAllWorkflows() {
       await closeBrowser();
     } catch (browserErr) {
       console.error('[Puppeteer] Browser close failed — process may still be running in background:', browserErr.message);
+    }
+
+    // Manual Outreach sync — runs after every pipeline run (Mon/Wed/Thu)
+    try {
+      console.log(`\n[${new Date().toISOString()}] --- Manual Outreach Sync ---`);
+      await runManualOutreachCron();
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] Manual outreach sync error:`, err.message);
     }
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -320,6 +405,17 @@ if (!process.argv.includes('--test') && !process.argv.includes('--manual')) {
       } catch (alertErr) {
         console.error('[Cron] Telegram alert also failed:', alertErr.message)
       }
+      // Hard watchdog: if the pipeline is still running 4 hours after the soft timeout
+      // fired, something is permanently stuck (e.g. a Promise that never resolves).
+      // Force-reset isRunning so the next scheduled cron tick is not blocked forever.
+      // Railway will NOT restart a process whose health endpoint is still responding,
+      // so this is the only safety net against a permanent isRunning deadlock.
+      setTimeout(() => {
+        if (isRunning) {
+          console.error('[Cron] WATCHDOG: pipeline still stuck after 4 hours — force-resetting isRunning')
+          isRunning = false
+        }
+      }, 4 * 60 * 60 * 1000).unref()
     }
   }, {
     timezone: 'America/New_York'
@@ -344,9 +440,21 @@ if (!process.argv.includes('--test') && !process.argv.includes('--manual')) {
     console.log(`[${new Date().toISOString()}] HubSpot push cron triggered`);
     const dryRun = process.env.AUTO_PUSH_TO_HUBSPOT !== 'true';
     try {
-      await pushPendingSignals({ dryRun });
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] HubSpot push error:`, err.message);
+      try {
+        await pushPendingSignals({ dryRun });
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] HubSpot push error:`, err.message);
+      }
+
+      // Run the enrollment queue after the push so today's newly queued contacts
+      // are eligible for release in the same cron window.
+      // The gate (HS_GATE_MODE) controls whether this is off / log / live.
+      try {
+        console.log(`[${new Date().toISOString()}] --- Enrollment Queue ---`);
+        await processEnrollmentQueue({ dryRun });
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] Enrollment queue error:`, err.message);
+      }
     } finally {
       isPushing = false;
     }
@@ -355,6 +463,22 @@ if (!process.argv.includes('--test') && !process.argv.includes('--manual')) {
   });
   console.log(`[Cron] HubSpot push scheduled: "0 8 * * 2,3,4" Tue/Wed/Thu (America/New_York)`);
   console.log(`[Cron] Push mode: ${process.env.AUTO_PUSH_TO_HUBSPOT === 'true' ? 'LIVE' : 'DRY-RUN (set AUTO_PUSH_TO_HUBSPOT=true to enable)'}`);
+
+  // --- OOO Re-enrollment Cron: 8 AM EST — 1st and 15th of each month (every ~2 weeks) ---
+  // Checks the OOO Google Sheet; for contacts whose Return Date + buffer has passed,
+  // sets signal_enroll_status = ready. The gated HubSpot workflow handles enrollment.
+  // ooo_reenroll_count is incremented; contacts are never re-enrolled beyond OOO_MAX_REENROLL times.
+  cron.schedule('0 8 1,15 * *', async () => {
+    console.log(`[${new Date().toISOString()}] OOO re-enrollment cron triggered`);
+    try {
+      await runOooCron();
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] OOO sync error:`, err.message);
+    }
+  }, {
+    timezone: 'America/New_York'
+  });
+  console.log(`[Cron] OOO re-enrollment scheduled: "0 8 1,15 * *" (1st and 15th of each month, America/New_York)`);
 
 } else {
   console.log(`[Cron] Test/manual mode — cron NOT registered (one-shot run only)`);

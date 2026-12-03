@@ -13,13 +13,22 @@ const VALID_SIGNAL_TYPES = [
   'News/Press',
   'Rebrand',
   'Funding',
+  'IPO',
+  'Competitive Arena',
+  'PE Acquisition',
 ]
 
 const VALID_PRIORITIES = ['HIGH', 'MEDIUM', 'LOW']
 
-// GET /api/signals — fetch signals with optional server-side filtering
+// GET /api/signals — fetch signals with optional server-side filtering and pagination
+// Query params:
+//   types      — comma-separated signal types (allowlisted)
+//   priorities — comma-separated priorities (HIGH, MEDIUM, LOW)
+//   limit      — max records to return (default 10000, max 10000)
+//   page       — page number, 1-indexed (default 1); only applied when pageSize > 0
+//   pageSize   — records per page (default 0 = disabled; max 1000)
 router.get('/', async (req, res) => {
-  const { types, priorities, limit } = req.query
+  const { types, priorities, limit, page, pageSize } = req.query
 
   const signalTypes = types
     ? types.split(',').map(t => t.trim()).filter(t => VALID_SIGNAL_TYPES.includes(t))
@@ -29,11 +38,26 @@ router.get('/', async (req, res) => {
     ? priorities.split(',').map(p => p.trim()).filter(p => VALID_PRIORITIES.includes(p))
     : []
 
-  const maxRecords = Math.min(parseInt(limit) || 10000, 10000)
+  const maxRecords  = Math.min(parseInt(limit) || 10000, 10000)
+  const parsedPage  = Math.max(1, parseInt(page) || 1)
+  const parsedSize  = Math.min(Math.max(0, parseInt(pageSize) || 0), 1000)
 
   try {
-    const signals = await getAllSignals({ signalTypes, priorities: priorityList, limit: maxRecords })
-    res.status(200).json({ signals, total: signals.length })
+    const allSignals = await getAllSignals({ signalTypes, priorities: priorityList, limit: maxRecords })
+
+    if (parsedSize > 0) {
+      const start  = (parsedPage - 1) * parsedSize
+      const paged  = allSignals.slice(start, start + parsedSize)
+      return res.status(200).json({
+        signals:    paged,
+        total:      allSignals.length,
+        page:       parsedPage,
+        pageSize:   parsedSize,
+        totalPages: Math.ceil(allSignals.length / parsedSize),
+      })
+    }
+
+    res.status(200).json({ signals: allSignals, total: allSignals.length })
   } catch (err) {
     console.error('[GET /api/signals] Airtable error:', err.message)
     res.status(500).json({ error: 'Failed to fetch signals' })
@@ -167,12 +191,18 @@ router.patch('/:id/field', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Value must be 200 characters or less' })
   }
 
+  // The pipeline rejects contacts whose industry is "unknown" — block it here too
+  // so users don't think they've fixed the signal when the pipeline will still drop it.
+  if (field === 'industry' && value.trim().toLowerCase() === 'unknown') {
+    return res.status(400).json({ success: false, error: '"Unknown" is not a valid industry. Please enter the actual industry (e.g. "Healthcare", "Retail", "Financial Services").' })
+  }
+
   try {
     await updateSignalField(id, field, value.trim())
     console.log(`[PATCH /api/signals/${id}/field] ✓ Updated ${field} for signal ${id}`)
     return res.json({ success: true })
   } catch (err) {
-    console.log(`[PATCH /api/signals/${id}/field] Airtable update failed: ${err.message}`)
+    console.error(`[PATCH /api/signals/${id}/field] Airtable update failed: ${err.message}`)
     return res.status(500).json({ success: false, error: 'Failed to save. Please try again.' })
   }
 })

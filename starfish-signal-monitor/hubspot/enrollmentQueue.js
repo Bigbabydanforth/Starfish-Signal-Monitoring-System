@@ -36,9 +36,17 @@ import 'dotenv/config';
 import Airtable from 'airtable';
 import axios    from 'axios';
 import { getSequenceRoute }  from './sequenceRouting.js';
-import { enrollInSequence }  from './enrollInSequence.js';
+import {
+  getMode,
+  isEnrollmentPaused,
+  runStartupCheck,
+  checkCircuitBreaker,
+  releaseWithProperties,
+  resetRunState,
+  getCounters,
+  sendTelegramAlert,
+} from './enrollmentGate.js';
 
-const HUBSPOT_TOKEN    = process.env.HUBSPOT_PRIVATE_APP_TOKEN;
 const HUBSPOT_BASE_URL = 'https://api.hubapi.com';
 
 const QUEUE_TABLE          = process.env.AIRTABLE_QUEUE_TABLE_ID || 'Enrollment Queue';
@@ -92,14 +100,15 @@ function getNextOutreachDate() {
 // ── Stamp HubSpot contact as enrolled ────────────────────────────────────────
 // Non-fatal — the actual sequence enrollment already succeeded.
 async function markContactEnrolled(contactId) {
-  if (!HUBSPOT_TOKEN || !contactId) return;
+  const token = process.env.HUBSPOT_PRIVATE_APP_TOKEN;
+  if (!token || !contactId) return;
   try {
     await axios.patch(
       `${HUBSPOT_BASE_URL}/crm/v3/objects/contacts/${contactId}`,
       { properties: { sequence_enrolled: 'true' } },
       {
         headers: {
-          Authorization:  `Bearer ${HUBSPOT_TOKEN}`,
+          Authorization:  `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
         timeout: 10000,
@@ -194,6 +203,35 @@ export async function addToEnrollmentQueue(entry) {
 export async function processEnrollmentQueue({ dryRun = false } = {}) {
   console.log('[Queue] ══════════════════════════════════════════');
   console.log('[Queue] Enrollment queue processor starting');
+
+  // ── Gate checks — must run before any Airtable or HubSpot access ─────────
+  const gateMode = getMode();
+  if (gateMode === 'off') {
+    console.log('[Queue] HS_GATE_MODE=off — doing nothing. Contacts stay unprocessed in Airtable.');
+    return { enrolled: 0, failed: 0, skipped: 0, dryRun };
+  }
+
+  if (isEnrollmentPaused()) {
+    console.log('[Queue] HS_ENROLL_PAUSE is set — skipping this run. Contacts stay unprocessed in Airtable.');
+    return { enrolled: 0, failed: 0, skipped: 0, dryRun };
+  }
+
+  if (!(await runStartupCheck())) {
+    console.log('[Queue] Gate startup check failed — halting this run. (An alert was already sent.)');
+    return { enrolled: 0, failed: 0, skipped: 0, dryRun };
+  }
+
+  const { blocked, count: readyCount } = await checkCircuitBreaker();
+  if (blocked) {
+    console.log(`[Queue] Circuit breaker blocked this run (${readyCount} contacts stuck as ready). (An alert was already sent.)`);
+    return { enrolled: 0, failed: 0, skipped: 0, dryRun };
+  }
+
+  resetRunState();
+  if (gateMode === 'log') {
+    console.log('[Queue] HS_GATE_MODE=log — decisions are logged. NO writes to HubSpot or Airtable for any contact.');
+  }
+
   // ── Soft-launch throttle ─────────────────────────────────────────────────
   // Week 1 (<7 days since LAUNCH_DATE):  cap 50  — David's confirmed pilot plan
   //   50 per campaign × 6 campaigns = 300 total contacts, spread across outreach days.
@@ -283,7 +321,7 @@ export async function processEnrollmentQueue({ dryRun = false } = {}) {
         ? `no sequence ID for ${signalType}/${abGroup}`
         : 'missing HubSpot Contact ID';
       console.log(`  [Queue] Skipping ${contactEmail} — ${reason}`);
-      if (!dryRun) {
+      if (!dryRun && gateMode !== 'log') {
         await safeUpdateRecord(record.id, {
           'Status':         'Failed',
           'Failure Reason': reason,
@@ -296,42 +334,61 @@ export async function processEnrollmentQueue({ dryRun = false } = {}) {
 
     // ── Dry-run ───────────────────────────────────────────────────────────
     if (dryRun) {
-      console.log(`  [Queue] Would enroll: ${contactEmail} → seq ${route.sequenceId} via ${route.ownerEmail} [${abGroup}]`);
-      enrolled++; // count as "would enroll" so the test assertion matches
+      console.log(`  [Queue] Would release: ${contactEmail} → ${signalType} [${abGroup}]`);
+      enrolled++;
       continue;
     }
 
-    // ── Live enrollment ───────────────────────────────────────────────────
-    const result = await enrollInSequence(hubspotId, route.sequenceId, route.ownerId);
+    // ── Gate: check status, write properties, set 'ready' ────────────────
+    // The gate reads the contact's signal_enroll_status FIRST. It calls writeProperties
+    // ONLY for a contact that passed the check, and ONLY in 'on' mode. It then sets
+    // signal_enroll_status = 'ready', which triggers the HubSpot workflow enrollment.
+    const gateResult = await releaseWithProperties(hubspotId, signalType, async () => {
+      // [VERIFY 53A Q5/Q6] The current queue does not write send_day / ab_test_group /
+      // signal_type here — those are written by pushSignalToHubSpot.js before queuing.
+      // If 53A confirms any property must be re-written at release time, add it here.
+    });
 
-    if (result.success) {
-      enrolled++;
-      const today = new Date().toISOString().split('T')[0];
-      const suffix = result.alreadyEnrolled ? ' (already enrolled)' : '';
-      console.log(`  [Queue] ✓ Enrolled ${contactEmail} → seq ${route.sequenceId}${suffix}`);
-
-      await safeUpdateRecord(record.id, {
-        'Status':         'Enrolled',
-        'Enrolled Date':  today,
-        'Failure Reason': '',
-        'Retry Count':    retryCount + 1,
-      });
-
-      await markContactEnrolled(hubspotId);
-
-    } else {
-      failed++;
-      console.error(`  [Queue] ✗ Failed ${contactEmail}: ${result.error} (HTTP ${result.status ?? 'n/a'})`);
-
-      await safeUpdateRecord(record.id, {
-        'Status':         'Failed',
-        'Failure Reason': result.error || 'unknown error',
-        'Retry Count':    retryCount + 1,
-      });
+    // Cap exhausted: no more releases possible this run — stop iterating
+    if (gateResult.outcome === 'skipped_run_cap') {
+      console.log('[Queue] Gate run cap reached — stopping loop');
+      break;
     }
 
-    // Brief pause to avoid HubSpot rate limits
-    await new Promise(r => setTimeout(r, 400));
+    if (gateResult.markProcessed) {
+      const today = new Date().toISOString().split('T')[0];
+      // already_ready = released in a prior run; released = released this run.
+      // Both close the Airtable record, but only 'released' counts as enrolled this run.
+      const isRelease = gateResult.outcome === 'released' || gateResult.outcome === 'already_ready';
+      await safeUpdateRecord(record.id, {
+        'Status':         isRelease ? 'Enrolled' : 'Failed',
+        'Enrolled Date':  isRelease ? today : null,
+        'Failure Reason': gateResult.reason || '',
+        'Retry Count':    retryCount + 1,
+      });
+      if (gateResult.outcome === 'released') {
+        // [VERIFY 53A Q18] markContactEnrolled writes sequence_enrolled:true to HubSpot.
+        // The workflow now tracks enrollment via signal_enroll_status. If sequence_enrolled
+        // is still used downstream, keep this call; otherwise remove it.
+        await markContactEnrolled(hubspotId);
+        enrolled++;
+      } else if (!isRelease) {
+        failed++;
+      }
+    } else {
+      console.log(`  [Queue] ${contactEmail}: ${gateResult.outcome} (${gateResult.reason}) — NOT marked processed, retried next run`);
+    }
+
+    // Only pause when a real HubSpot call was made (gate_off / paused make no calls)
+    if (gateResult.outcome !== 'gate_off' && gateResult.outcome !== 'paused') {
+      await new Promise(r => setTimeout(r, 400));
+    }
+  }
+
+  const gateCounters = getCounters();
+  console.log('[Queue] Gate counters:', JSON.stringify(gateCounters));
+  if (gateCounters.errors > 0) {
+    await sendTelegramAlert(`[Queue] ${gateCounters.errors} contact(s) hit gate errors this run. They were NOT marked processed and will be retried. Counters: ${JSON.stringify(gateCounters)}`);
   }
 
   console.log('[Queue] ══════════════════════════════════════════');

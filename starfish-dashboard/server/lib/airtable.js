@@ -46,14 +46,26 @@ function mapRecord(record) {
     claude_generated_at: record.get('Claude Generated At') || null,
     ab_test_group:       record.get('AB Test Group') || null,
     proof_clients:       record.get('Proof Clients') || null,
-    email_1_subject:     record.get('Email 1 Subject') || null,
-    email_1_body:        record.get('Email 1 Body') || null,
-    email_2_body:        record.get('Email 2 Body') || null,
-    email_3_body:        record.get('Email 3 Body') || null,
-    email_4_body:        record.get('Email 4 Body') || null,
-    email_5_body:        record.get('Email 5 Body') || null,
-    email_6_body:        record.get('Email 6 Body') || null,
-    email_7_body:        record.get('Email 7 Body') || null,
+    email_1_subject:  record.get('Email 1 Subject')  || null,
+    email_1_body:     record.get('Email 1 Body')     || null,
+    email_2_subject:  record.get('Email 2 Subject')  || null,
+    email_2_body:     record.get('Email 2 Body')     || null,
+    email_3_subject:  record.get('Email 3 Subject')  || null,
+    email_3_body:     record.get('Email 3 Body')     || null,
+    email_4_subject:  record.get('Email 4 Subject')  || null,
+    email_4_body:     record.get('Email 4 Body')     || null,
+    email_5_subject:  record.get('Email 5 Subject')  || null,
+    email_5_body:     record.get('Email 5 Body')     || null,
+    email_6_subject:  record.get('Email 6 Subject')  || null,
+    email_6_body:     record.get('Email 6 Body')     || null,
+    email_7_subject:  record.get('Email 7 Subject')  || null,
+    email_7_body:     record.get('Email 7 Body')     || null,
+    email_8_subject:  record.get('Email 8 Subject')  || null,
+    email_8_body:     record.get('Email 8 Body')     || null,
+    email_9_subject:  record.get('Email 9 Subject')  || null,
+    email_9_body:     record.get('Email 9 Body')     || null,
+    email_10_subject: record.get('Email 10 Subject') || null,
+    email_10_body:    record.get('Email 10 Body')    || null,
   }
 }
 
@@ -175,28 +187,35 @@ export async function getSignalById(id) {
   return signal
 }
 
+// Update a single field on every cached signal that matches the given id,
+// so one user's status click doesn't wipe the cache for everyone else.
+// createSignal() still calls signalsCache.clear() since a new record must
+// appear at the right position in the sorted list.
+function patchCachedRecord(id, fields) {
+  for (const entry of signalsCache.values()) {
+    const idx = entry.signals.findIndex(s => s.id === id)
+    if (idx !== -1) entry.signals[idx] = { ...entry.signals[idx], ...fields }
+  }
+}
+
 export async function updateSignalStatus(id, status) {
   await base(TABLE).update(id, { Status: status })
-  signalsCache.clear()
-  bsiCache.clear()
+  patchCachedRecord(id, { status })
 }
 
 export async function updateHubspotPushed(id) {
   await base(TABLE).update(id, { 'HubSpot Pushed': true })
-  signalsCache.clear()
-  bsiCache.clear()
+  patchCachedRecord(id, { hubspot_pushed: true })
 }
 
 export async function updateContactInfo(id, contactInfo) {
   await base(TABLE).update(id, { 'Contact Info': contactInfo })
-  signalsCache.clear()
-  bsiCache.clear()
+  patchCachedRecord(id, { contact_info: contactInfo })
 }
 
 export async function updateAcquiredCompany(id, acquiredCompany) {
   await base(TABLE).update(id, { 'Acquired Company': acquiredCompany })
-  signalsCache.clear()
-  bsiCache.clear()
+  patchCachedRecord(id, { acquired_company: acquiredCompany })
 }
 
 // updateSignalField — used by PATCH /api/signals/:id/field (inline edit on Signal Detail)
@@ -210,8 +229,7 @@ export async function updateSignalField(id, fieldName, value) {
   const airtableField = FIELD_MAP[fieldName]
   if (!airtableField) throw new Error(`Unknown field: ${fieldName}`)
   await base(TABLE).update(id, { [airtableField]: value })
-  signalsCache.clear()
-  bsiCache.clear()
+  patchCachedRecord(id, { [fieldName]: value })
 }
 
 export async function createSignal(fields) {

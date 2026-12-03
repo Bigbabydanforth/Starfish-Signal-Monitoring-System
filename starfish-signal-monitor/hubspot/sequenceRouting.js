@@ -16,10 +16,12 @@
  *   Called once at pipeline startup (execution/main.js).
  *
  * SENDER ROUTING (confirmed by Zack, updated 2026-09-02):
- *   David    → Job Change, M&A Activity, Funding
+ *   David    → Job Change, M&A Activity, Funding, PE Acquisition
  *   Zack     → Website Visitor
  *   Zack     → Rebrand (zack@starfishco.com — BCI domain not yet available)
  *   Cole + Andrew (50/50 alternating) → News/Press, Brand Strategy Intent
+ *   Cole (fixed, never round-robin)  → Competitive Arena
+ *   Andrew   → IPO (fixed, never round-robin)
  *
  * SEQUENCE IDs:
  *   Starfish sequences — confirmed by Zack, all IDs live.
@@ -28,6 +30,20 @@
  */
 
 import 'dotenv/config';
+
+// ── Signal type normalisation ─────────────────────────────────────────────────
+// Maps alternate / lowercase / verbose variants to the canonical signal type string.
+// Applied at the start of getSequenceRoute() so callers can pass any reasonable form.
+const NORMALISE_MAP = {
+  'ipo':                     'IPO',
+  'ipo sequence':            'IPO',
+  'initial public offering': 'IPO',
+  'competitive arena':       'Competitive Arena',
+  'pe acquisition':             'PE Acquisition',
+  'pe acquisitions':            'PE Acquisition',
+  'private equity acquisition': 'PE Acquisition',
+  'private equity':             'PE Acquisition',
+};
 
 // ── Sender configs: first name + meeting link ─────────────────────────────────
 // Used by substituteTokens() in pushSignalToHubSpot.js to replace
@@ -123,13 +139,31 @@ const STATIC_ROUTING = {
     starfish:   process.env.HS_SEQ_REBRAND_STARFISH || null,
     claude:     process.env.HS_SEQ_REBRAND_CLAUDE   || null,
   },
+  'IPO': {
+    ownerEmail: process.env.ANDREW_SENDER_EMAIL      || 'andrew@starfishco.com',
+    ownerId:    process.env.ANDREW_HUBSPOT_OWNER_ID  || null,
+    starfish:   process.env.IPO_STARFISH_SEQ_ID      || null,
+    claude:     process.env.IPO_CLAUDE_SEQ_ID        || null,
+  },
+  'PE Acquisition': {
+    ownerEmail: process.env.DAVID_SENDER_EMAIL                 || 'david@starfishco.com',
+    ownerId:    process.env.DAVID_HUBSPOT_OWNER_ID             || null,
+    starfish:   process.env.PE_ACQUISITION_STARFISH_SEQ_ID     || null,
+    claude:     process.env.PE_ACQUISITION_CLAUDE_SEQ_ID       || null,
+  },
+  'Competitive Arena': {
+    ownerEmail: process.env.COLE_SENDER_EMAIL      || 'cole@starfishco.com',
+    ownerId:    process.env.COLE_HUBSPOT_OWNER_ID  || '94771514',
+    starfish:   process.env.COMPETITIVE_ARENA_STARFISH_SEQ_ID  || null,
+    claude:     process.env.COMPETITIVE_ARENA_CLAUDE_SEQ_ID    || null,
+  },
 };
 
 // Signal types that use the Cole/Andrew 50/50 split — resolved dynamically at lookup time
 const COLE_ANDREW_SIGNAL_TYPES = new Set(['News/Press', 'Brand Strategy Intent']);
 const COLE_ANDREW_SEQ = {
-  'News/Press':           { starfish: process.env.HS_SEQ_NEWS_STARFISH,    claude: process.env.HS_SEQ_NEWS_CLAUDE    },
-  'Brand Strategy Intent':{ starfish: process.env.HS_SEQ_BSI_STARFISH,     claude: process.env.HS_SEQ_BSI_CLAUDE     },
+  'News/Press':           { starfish: process.env.HS_SEQ_NEWS_STARFISH, claude: process.env.HS_SEQ_NEWS_CLAUDE },
+  'Brand Strategy Intent':{ starfish: process.env.HS_SEQ_BSI_STARFISH,  claude: process.env.HS_SEQ_BSI_CLAUDE },
 };
 
 /**
@@ -142,6 +176,9 @@ const COLE_ANDREW_SEQ = {
  *   sequenceId will be null if the env var is not yet set.
  */
 export function getSequenceRoute(signalType, abGroup = 'starfish') {
+  const normalised = NORMALISE_MAP[(signalType || '').toLowerCase()] || signalType;
+  signalType = normalised; // eslint-disable-line no-param-reassign
+
   if (COLE_ANDREW_SIGNAL_TYPES.has(signalType)) {
     const seqs = COLE_ANDREW_SEQ[signalType];
 
@@ -179,16 +216,33 @@ export function getSequenceRoute(signalType, abGroup = 'starfish') {
 }
 
 /**
- * Logs a warning for every missing sequence ID or owner ID.
- * Non-fatal — does not throw.
+ * Validates HubSpot sequence routing table.
+ * Logs warnings for missing sequence/owner IDs.
+ * Throws when CA_MODE=live and CA sequence IDs are unset.
  * Called once at pipeline startup from execution/main.js.
  */
 export function validateRoutingTable() {
   console.log('[Routing] Validating HubSpot sequence routing table...');
   let warnings = 0;
 
+  const caMode = (process.env.CA_MODE || 'shadow').toLowerCase();
+
+  // CA sequence IDs are mandatory in live mode — throw so the pipeline fails fast
+  // rather than silently skipping every CA contact at enrollment.
+  if (caMode === 'live') {
+    if (!process.env.COMPETITIVE_ARENA_STARFISH_SEQ_ID) {
+      throw new Error('COMPETITIVE_ARENA_STARFISH_SEQ_ID is required when CA_MODE=live');
+    }
+    if (!process.env.COMPETITIVE_ARENA_CLAUDE_SEQ_ID) {
+      throw new Error('COMPETITIVE_ARENA_CLAUDE_SEQ_ID is required when CA_MODE=live');
+    }
+  }
+
   // Check static routes
   for (const [signalType, route] of Object.entries(STATIC_ROUTING)) {
+    // CA sequence IDs are only required when CA_MODE=live — suppress noise in shadow/off mode
+    if (signalType === 'Competitive Arena' && caMode !== 'live') continue;
+
     if (!route.starfish) {
       console.warn(`[Routing] ⚠️  No Starfish sequence ID for: ${signalType}`);
       warnings++;

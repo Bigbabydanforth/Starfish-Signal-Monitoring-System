@@ -10,6 +10,7 @@ import compression from 'compression'
 import signalsRouter  from './routes/signals.js'
 import hubspotRouter  from './routes/hubspot.js'
 import contactsRouter from './routes/contacts.js'
+import { requireAuth } from './middleware/auth.js'
 
 const app = express()
 
@@ -52,7 +53,8 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok' })
 })
 
-// Routes
+// Routes — all /api routes require a valid Supabase session
+app.use('/api', requireAuth)
 app.use('/api/signals',  signalsRouter)
 app.use('/api',          hubspotRouter)
 app.use('/api/contacts', contactsRouter)

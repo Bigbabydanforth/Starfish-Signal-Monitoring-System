@@ -1,0 +1,116 @@
+{
+  "ranAt": "2026-11-19T14:21:11.595Z",
+  "summary": {
+    "total": 127,
+    "released": 4,
+    "would_release": 0,
+    "deferred_cap": 0,
+    "waiting": 0,
+    "pending": 43,
+    "in_sequence": 47,
+    "in_sequence_unknown": 0,
+    "no_date": 0,
+    "bad_date": 0,
+    "no_send_day": 0,
+    "emails_incomplete": 0,
+    "emails_generated": 0,
+    "blocked": 1,
+    "not_in_hubspot": 32,
+    "max_reached": 0,
+    "registered": 0,
+    "errors": 0,
+    "dryRun": false,
+    "canWrite": true,
+    "canRelease": true,
+    "notes": [
+      "row 3 dave.przesiek@rsbenefits.com: not in HubSpot",
+      "row 13 lisa.kuszmar@amwins.com: not in HubSpot",
+      "row 15 amknight@crcgroup.com: not in HubSpot",
+      "row 28 patrick.butler@sidusspace.com: not in HubSpot",
+      "row 45 rjones@intelichart.com: not in HubSpot",
+      "row 68 allison.swaters@us.forvismazars.com: not in HubSpot",
+      "row 80 john.carter@yorkcountysc.gov: not in HubSpot",
+      "row 81 jsalerno@focusbrands.com: not in HubSpot",
+      "row 83 ljarosz@suffolk.com: not in HubSpot",
+      "row 84 elsdp@wearehuman8.com: not in HubSpot",
+      "row 85 anperez@amerijet.com: not in HubSpot",
+      "row 87 shelley.schamach@materialplus.io: not in HubSpot",
+      "row 88 acushing@wpi.edu: not in HubSpot",
+      "row 89 jodi.cohen@xerox.com: not in HubSpot",
+      "row 90 eborkowsky@bucks.com: not in HubSpot",
+      "row 91 sara.sharpe@bucks.com: not in HubSpot",
+      "row 92 rachel.beers@bucks.com: not in HubSpot",
+      "row 93 mikala.friedrich@scooterscoffee.com: not in HubSpot",
+      "row 94 mitch.walden@scooterscoffee.com: not in HubSpot",
+      "row 95 kyle.todd@dentons.com: not in HubSpot",
+      "row 96 john.feltz@imacorp.com: not in HubSpot",
+      "row 97 tdaly@wmeagency.com: not in HubSpot",
+      "row 99 kylepicchielo@learfield.com: not in HubSpot",
+      "row 101 nicholas.godfrey@dinsmore.com: not in HubSpot",
+      "row 106 benjamin.stanislav@va.gov: not in HubSpot",
+      "row 107 lgrikis@sheppard.com: not in HubSpot",
+      "row 112 cori.duckworth@streamrealty.com: not in HubSpot",
+      "row 114 joe.huwel@nineenergyservice.com: not in HubSpot",
+      "row 120 anthony.moag@whiting-turner.com: not in HubSpot",
+      "row 121 hbaker@rawlings.com: not in HubSpot",
+      "row 122 jon.chambers@creativeplanning.com: not in HubSpot",
+      "row 125 james.webb@salesforce.com: not in HubSpot"
+    ],
+    "errorList": [],
+    "releasedList": [
+      {
+        "row": 117,
+        "email": "christine.cenicola@impact-xm.com",
+        "group": "starfish",
+        "prevStatus": "legacy"
+      },
+      {
+        "row": 118,
+        "email": "lorena.kirby@payroc.com",
+        "group": "starfish",
+        "prevStatus": "legacy"
+      },
+      {
+        "row": 119,
+        "email": "barbara.hawes@navitus.com",
+        "group": "starfish",
+        "prevStatus": "legacy"
+      },
+      {
+        "row": 129,
+        "email": "zrogers@fidelitone.com",
+        "group": "starfish",
+        "prevStatus": "legacy"
+      }
+    ],
+    "needEmailGeneration": [],
+    "skipped_newest": 10
+  },
+  "skippedNewestRows": [
+    132,
+    133,
+    134,
+    135,
+    136,
+    137,
+    138,
+    139,
+    140,
+    141
+  ],
+  "rejected": [],
+  "duplicates": [
+    {
+      "rowNumber": 103,
+      "email": "jason.jordan@swagelok.com"
+    },
+    {
+      "rowNumber": 104,
+      "email": "kevin.xie@butcherbox.com"
+    },
+    {
+      "rowNumber": 105,
+      "email": "hbucher@ksmcpa.com"
+    }
+  ]
+}

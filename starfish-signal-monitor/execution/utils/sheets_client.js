@@ -73,17 +73,31 @@ async function appendRows(records) {
   const sheetId = process.env.GOOGLE_SHEET_ID;
   const rows    = records.map(rec => recordToRow(rec));
 
-  // Find the true last populated row by reading all of column A.
-  // Filter out empty cells and take the count — the next empty row is count + 1.
+  // Find the true last populated row by reading columns A–D.
+  // Using multiple columns guards against rows where Company Name (col A) was
+  // manually blanked — checking any cell in A–D ensures we don't miscalculate
+  // the last row and overwrite real data below a blank company-name cell.
   // Minimum is DATA_START_ROW so we never overwrite the header rows (1–4).
-  const colA = await sheets.spreadsheets.values.get({
-    spreadsheetId: sheetId,
-    range:         `${SHEET_NAME}!A:A`,
-  });
-  const colAValues  = colA.data.values || [];
+  let scanResult;
+  try {
+    scanResult = await sheets.spreadsheets.values.get({
+      spreadsheetId: sheetId,
+      range:         `${SHEET_NAME}!A:D`,
+    });
+  } catch (err) {
+    if (err.message?.includes('Unable to parse range') || err.code === 400) {
+      throw new Error(
+        `Google Sheets tab "${SHEET_NAME}" not found. ` +
+        `Check that the sheet tab is named exactly "${SHEET_NAME}" (case-sensitive). ` +
+        `Original error: ${err.message}`
+      );
+    }
+    throw err;
+  }
+  const scanRows    = scanResult.data.values || [];
   const lastDataRow = Math.max(
     DATA_START_ROW - 1,
-    colAValues.reduce((max, row, idx) => (row[0] ? idx + 1 : max), 0)
+    scanRows.reduce((max, row, idx) => (row.some(cell => cell) ? idx + 1 : max), 0)
   );
   const nextRow = lastDataRow + 1;
 

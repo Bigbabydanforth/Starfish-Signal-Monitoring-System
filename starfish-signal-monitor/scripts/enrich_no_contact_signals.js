@@ -26,9 +26,10 @@
  * ⚠️  BEFORE RUNNING LIVE: create "Proof Clients" field in Airtable (Long text).
  *
  * Run:
- *   node --env-file=.env scripts/enrich_no_contact_signals.js              (preview)
- *   node --env-file=.env scripts/enrich_no_contact_signals.js --live       (update Airtable)
- *   node --env-file=.env scripts/enrich_no_contact_signals.js --batch=20   (limit to 20 companies)
+ *   node --env-file=.env scripts/enrich_no_contact_signals.js              (preview — 0 API credits, skips first 3000)
+ *   node --env-file=.env scripts/enrich_no_contact_signals.js --live       (enrich via Apollo/Hunter + update Airtable)
+ *   node --env-file=.env scripts/enrich_no_contact_signals.js --live --batch=5 (limit to 5 companies)
+ *   node --env-file=.env scripts/enrich_no_contact_signals.js --skip=3000  (custom skip offset, default 3000)
  */
 
 import 'dotenv/config';
@@ -46,6 +47,8 @@ import { isFakeEmail, verifyEmail }  from '../execution/utils/email_validator.js
 const LIVE          = process.argv.includes('--live');
 const batchArg      = process.argv.find(a => a.startsWith('--batch='));
 const MAX_COMPANIES = batchArg ? parseInt(batchArg.split('=')[1], 10) : Infinity;
+const skipArg       = process.argv.find(a => a.startsWith('--skip=') || a.startsWith('--offset='));
+const SKIP_SIGNALS  = (skipArg && !isNaN(parseInt(skipArg.split('=')[1], 10))) ? parseInt(skipArg.split('=')[1], 10) : 3000;
 
 const PLACEHOLDER = 'email_not_unlocked@domain.com';
 const APOLLO_BASE = process.env.APOLLO_API_URL || 'https://api.apollo.io/v1';
@@ -186,26 +189,31 @@ async function resolveCompanyInfo(companyName, knownWebsite, contactInfoWebsite)
 async function run() {
   console.log('════════════════════════════════════════════════════════════');
   console.log(`ENRICH NO-CONTACT SIGNALS [${LIVE ? 'LIVE — writing to Airtable' : 'PREVIEW — no writes'}]`);
+  console.log(`Skip offset: ${SKIP_SIGNALS} records | Max companies: ${MAX_COMPANIES === Infinity ? 'All' : MAX_COMPANIES}`);
   console.log('════════════════════════════════════════════════════════════\n');
 
   // ── Fetch ─────────────────────────────────────────────────────────────────────
-  console.log('Fetching unpushed records from Airtable...');
-  let allRecords;
+  console.log('Fetching all records from Airtable database...');
+  let allDatabaseRecords;
   try {
-    allRecords = await query({
-      filterByFormula: 'NOT({HubSpot Pushed} = TRUE())',
+    allDatabaseRecords = await query({
       fields: [
         'Contact Info', 'Company Name', 'Company Website',
         'Signal Type',  'Send Day',     'Bespoke',
         'Industry',     'Acquired Company', 'AB Test Group', 'Brief',
+        'HubSpot Pushed',
       ],
-    }, 120000);
+    }, 180000);
   } catch (err) {
     console.error('Airtable fetch failed:', err.message);
     process.exit(1);
   }
 
-  const noEmailRecords = allRecords.filter(r => isNoEmail(r.fields['Contact Info'] || ''));
+  const totalDatabaseRecords  = allDatabaseRecords.length;
+  const skippedCount          = Math.min(SKIP_SIGNALS, totalDatabaseRecords);
+  const targetDatabaseRecords = allDatabaseRecords.slice(SKIP_SIGNALS);
+  const unpushedRecords       = targetDatabaseRecords.filter(r => r.fields['HubSpot Pushed'] !== true);
+  const noEmailRecords        = unpushedRecords.filter(r => isNoEmail(r.fields['Contact Info'] || ''));
 
   // Count by reason
   const reasonCounts = { Placeholder: 0, 'Contact Needed': 0, 'Research Needed': 0, 'LinkedIn Only': 0, 'Truly Empty': 0 };
@@ -214,7 +222,10 @@ async function run() {
     reasonCounts[reason] = (reasonCounts[reason] || 0) + 1;
   }
 
-  console.log(`  Total unpushed records     : ${allRecords.length}`);
+  console.log(`  Total database records     : ${totalDatabaseRecords}`);
+  console.log(`  Skipped records            : ${skippedCount} (records 1 to ${skippedCount})`);
+  console.log(`  Remaining records in scope : ${targetDatabaseRecords.length}${targetDatabaseRecords.length > 0 ? ` (records ${skippedCount + 1} to ${totalDatabaseRecords})` : ''}`);
+  console.log(`  Unpushed records in scope  : ${unpushedRecords.length}`);
   console.log(`  Records with no real email : ${noEmailRecords.length}`);
   for (const [reason, count] of Object.entries(reasonCounts)) {
     if (count > 0) console.log(`    ${reason.padEnd(20)} : ${count}`);
@@ -234,6 +245,48 @@ async function run() {
   console.log(`  Unique companies to enrich : ${companyGroups.size}`);
   if (MAX_COMPANIES < Infinity) console.log(`  (Capped at ${MAX_COMPANIES} by --batch flag)\n`);
   else console.log('');
+
+  // Breakdown by signal type
+  const typeCounts = {};
+  for (const r of noEmailRecords) {
+    const st = r.fields['Signal Type'] || 'Unknown';
+    typeCounts[st] = (typeCounts[st] || 0) + 1;
+  }
+  console.log('  Breakdown by Signal Type:');
+  for (const [st, count] of Object.entries(typeCounts)) {
+    console.log(`    ${st.padEnd(25)} : ${count}`);
+  }
+  console.log('');
+
+  // ── Preview Mode Guard (Zero API calls, Zero credits used) ────────────────────
+  if (!LIVE) {
+    console.log('════════════════════════════════════════════════════════════');
+    console.log('PREVIEW COMPLETE — ZERO EXTERNAL APIS CALLED (0 CREDITS USED)');
+    console.log('════════════════════════════════════════════════════════════');
+    console.log('  Summary of what will be processed on --live:');
+    console.log(`    • Database records skipped : ${skippedCount} (rows 1 to ${skippedCount})`);
+    console.log(`    • Database records in scope: ${targetDatabaseRecords.length} (rows ${skippedCount + 1} to ${totalDatabaseRecords})`);
+    console.log(`    • Unpushed records in scope: ${unpushedRecords.length}`);
+    console.log(`    • Records needing contacts : ${noEmailRecords.length}`);
+    console.log(`    • Unique companies to query: ${companyGroups.size}`);
+    console.log('');
+    console.log('  Sample of companies queued for enrichment:');
+    const sampleCompanies = Array.from(companyGroups.keys()).slice(0, 15);
+    for (const c of sampleCompanies) {
+      const recs = companyGroups.get(c);
+      console.log(`    - ${c} (${recs.length} record${recs.length > 1 ? 's' : ''} — ${recs[0].fields['Signal Type'] || 'Unknown'})`);
+    }
+    if (companyGroups.size > 15) {
+      console.log(`    ... and ${companyGroups.size - 15} more companies`);
+    }
+    console.log('');
+    console.log('  🔒 All external APIs (Apollo, Hunter, Puppeteer, Claude) were BYPASSED.');
+    console.log('  To perform live enrichment and write updates to Airtable, run with --live:');
+    console.log('    node --env-file=.env scripts/enrich_no_contact_signals.js --live --batch=5');
+    console.log('    node --env-file=.env scripts/enrich_no_contact_signals.js --live');
+    console.log('════════════════════════════════════════════════════════════');
+    return;
+  }
 
   // ── Enrich ────────────────────────────────────────────────────────────────────
   let companiesProcessed = 0;
@@ -434,15 +487,15 @@ async function run() {
   console.log('\n════════════════════════════════════════════════════════════');
   console.log('RESULTS');
   console.log('════════════════════════════════════════════════════════════');
+  console.log(`  Database records skipped : ${skippedCount}`);
+  console.log(`  Records in scope         : ${targetDatabaseRecords.length}`);
+  console.log(`  Unpushed records in scope: ${unpushedRecords.length}`);
   console.log(`  Companies processed      : ${companiesProcessed}`);
   console.log(`  Contacts found           : ${contactsFound}`);
   console.log(`  Contacts not found       : ${contactsNotFound}`);
   console.log(`  Airtable records queued  : ${airtableUpdates.length}`);
 
-  if (!LIVE) {
-    console.log('\n  This was a PREVIEW — run with --live to apply all changes.');
-    console.log('  ⚠️  Ensure "Proof Clients" field exists in Airtable before running --live.');
-  }
+  console.log('\n  ✅ Live enrichment complete.');
   console.log('════════════════════════════════════════════════════════════');
 
   // Close the shared Puppeteer browser instance (no-op if it was never opened)

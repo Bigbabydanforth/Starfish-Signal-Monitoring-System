@@ -150,6 +150,29 @@ function _isCorporateEmployee(title, companyName) {
   return !_KNOWN_MLM_COMPANIES.some(mlm => c.includes(mlm));
 }
 
+// Returns true when the email local part is plausibly derived from the person's name.
+// Catches Apollo data errors like "Nelissa Okamoto → nbiensach@company.com" where the
+// email belongs to a different person with the same first initial.
+// Short local parts (≤ 4 chars, e.g. initials mj@) only need the first initial to match.
+// Longer local parts must also contain at least one 3-char fragment of the first or last name.
+function _isEmailNamePlausible(firstName, lastName, email) {
+  if (!firstName || !email) return true; // can't check without both name and email
+  const local = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+  const first = (firstName || '').toLowerCase().replace(/[^a-z]/g, '');
+  const last  = (lastName  || '').toLowerCase().replace(/[^a-z]/g, '');
+  if (!first) return true;
+  // First initial must appear somewhere in the local part
+  if (!local.includes(first[0])) return false;
+  // Short local parts (initials-only like "mj@") — initial match is sufficient
+  if (local.length <= 4) return true;
+  // Longer local parts: at least one 3-char fragment of first or last name must match
+  const firstFrag = first.slice(0, 3);
+  const lastFrag  = last.slice(0, 3);
+  if (firstFrag.length >= 3 && local.includes(firstFrag)) return true;
+  if (lastFrag.length  >= 3 && local.includes(lastFrag))  return true;
+  return false; // longer local part with neither name fragment — likely wrong person
+}
+
 // Returns true when the title is worth spending an email unlock credit on.
 function _isUnlockTarget(title) {
   if (!title) return false;
@@ -422,8 +445,17 @@ export async function findBroadcastContacts({ domain, companyName, companyWebsit
     return [];
   }
 
-  // Dedup: skip any broadcast contact whose email matches the fixedContact
-  const excludeEmail = fixedContact?.email?.toLowerCase() || null;
+  // Dedup: track every contact already in the list (email + full name) to prevent
+  // the same person appearing twice — once as fixedContact and again via Apollo/Hunter,
+  // or twice from Apollo when the API returns near-duplicate records.
+  const seenEmails = new Set();
+  const seenNames  = new Set();
+  if (fixedContact?.email) seenEmails.add(fixedContact.email.toLowerCase());
+  if (fixedContact?.name) {
+    const fixedName = fixedContact.name.toLowerCase().trim();
+    if (fixedName) seenNames.add(fixedName);
+  }
+  const excludeEmail = fixedContact?.email?.toLowerCase() || null; // kept for existing log messages
 
   // ── Step 1: Apollo broadcast search ─────────────────────────────────────────
   if (!getBreaker('apollo').isOpen()) {
@@ -434,6 +466,16 @@ export async function findBroadcastContacts({ domain, companyName, companyWebsit
 
       if (excludeEmail && c.email && c.email.toLowerCase() === excludeEmail) {
         console.log(`  [Broadcast] ⏭️  ${c.firstName} ${c.lastName || ''} — same as Contact #1`);
+        continue;
+      }
+      // Skip if we have already added this person by email or by name
+      if (c.email && seenEmails.has(c.email.toLowerCase())) {
+        console.log(`  [Broadcast] ⏭️  ${c.firstName} ${c.lastName || ''} — duplicate email`);
+        continue;
+      }
+      const fullName = `${c.firstName} ${c.lastName || ''}`.toLowerCase().trim();
+      if (seenNames.has(fullName)) {
+        console.log(`  [Broadcast] ⏭️  ${c.firstName} ${c.lastName || ''} — duplicate name`);
         continue;
       }
       if (!_isUnlockTarget(c.title)) {
@@ -475,6 +517,13 @@ export async function findBroadcastContacts({ domain, companyName, companyWebsit
         verifiedEmail = null;
       }
 
+      // Name plausibility check — reject emails where the local part doesn't contain
+      // any fragment of the person's name (catches Apollo wrong-person data errors).
+      if (verifiedEmail && !_isEmailNamePlausible(c.firstName, c.lastName, verifiedEmail)) {
+        console.log(`  [Broadcast] ⛔ ${c.firstName} ${c.lastName || ''} — email ${verifiedEmail} doesn't match name — keeping LinkedIn only`);
+        verifiedEmail = null;
+      }
+
       if (!verifiedEmail && !c.linkedin_url) continue;
 
       contacts.push(_makeContact({
@@ -486,6 +535,8 @@ export async function findBroadcastContacts({ domain, companyName, companyWebsit
         linkedinUrl:       c.linkedin_url,
         source:            'apollo'
       }));
+      if (verifiedEmail) seenEmails.add(verifiedEmail.toLowerCase());
+      seenNames.add(`${c.firstName} ${c.lastName || ''}`.toLowerCase().trim());
       console.log(`  [Broadcast] ➕ ${c.firstName} ${c.lastName || ''} (${c.title || 'Unknown'})${verifiedEmail ? ` → ${verifiedEmail}` : ' — LinkedIn only'}`);
     }
     await new Promise(r => setTimeout(r, 400));
@@ -511,6 +562,16 @@ export async function findBroadcastContacts({ domain, companyName, companyWebsit
         if (!e.first_name?.trim()) continue;
         if (!_isNameComplete(e.first_name, e.last_name)) continue;
         if (!_isCurrentlyEmployed(e.position))           continue;
+        // Dedup against contacts already added from Apollo or fixedContact
+        if (e.value && seenEmails.has(e.value.toLowerCase())) {
+          console.log(`  [Broadcast/Hunter] ⏭️  ${e.first_name} ${e.last_name || ''} — duplicate email`);
+          continue;
+        }
+        const hunterName = `${e.first_name} ${e.last_name || ''}`.toLowerCase().trim();
+        if (seenNames.has(hunterName)) {
+          console.log(`  [Broadcast/Hunter] ⏭️  ${e.first_name} ${e.last_name || ''} — duplicate name`);
+          continue;
+        }
         if (!_isCorporateEmployee(e.position, companyName)) {
           console.log(`  [Broadcast/Hunter] ⛔ ${e.first_name} ${e.last_name || ''} (${e.position}) — MLM/distributor title`);
           continue;
@@ -541,6 +602,8 @@ export async function findBroadcastContacts({ domain, companyName, companyWebsit
           linkedinUrl:       e.linkedin,
           source:            'hunter'
         }));
+        if (verifiedEmail) seenEmails.add(verifiedEmail.toLowerCase());
+        seenNames.add(`${e.first_name} ${e.last_name || ''}`.toLowerCase().trim());
         console.log(`  [Broadcast/Hunter] ➕ ${e.first_name} ${e.last_name || ''} (${e.position || 'Unknown'})${verifiedEmail ? ` → ${verifiedEmail}` : ' — LinkedIn only'}`);
       }
     } catch (err) {

@@ -1,0 +1,3 @@
+// Moved to test_fake_hubspot_preload.js (ESM).
+// Usage: node --import ./test_fake_hubspot_preload.js scripts/<script>.js ...
+throw new Error('Use: node --import ./test_fake_hubspot_preload.js scripts/<script>.js ...');

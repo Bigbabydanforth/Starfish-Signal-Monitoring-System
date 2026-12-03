@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 
 import { extractCompanyName, parseHeadquarters, sanitizeApiInput, sanitizeRevenue } from './text_parsing.js';
 import { query as airtableQuery } from './airtable_client.js';
+import { getBreaker } from './circuit_breaker.js';
 
 // Retry delay with jitter — prevents thundering herd when multiple concurrent
 // workflow runs all hit a rate limit and retry at exactly the same moment.
@@ -137,7 +138,12 @@ async function enrichCompanyWithApollo(companyName, websiteUrl) {
     return res.data?.organization || res.data || {};
   } catch (err) {
     const status = err.response?.status;
-    if (status !== 422 && status !== 404) {
+    if (status === 401) {
+      // 401 = revoked/invalid token — trips the circuit so the next enrichment
+      // call is skipped rather than silently returning empty data 3 more times.
+      getBreaker('Apollo').recordFailure('401 Unauthorized — check APOLLO_API_KEY');
+      console.warn('[Apollo/enrich] 401 Unauthorized — API key invalid or revoked');
+    } else if (status !== 422 && status !== 404) {
       // 422/404 = company not in Apollo — expected, not worth logging
       console.warn(`  [Apollo/enrich] Company enrichment failed for "${companyName || websiteUrl}" (${status ?? err.message})`);
     }
@@ -372,10 +378,6 @@ async function fetchApolloSignals() {
 
   return signals;
 }
-
-// ─── PDL as job-change SOURCE ─────────────────────────────────────────────────
-// Note: Coresignal was removed — date verification is now done manually by
-// Gideon via Telegram (workflow_3b_verify_pdl.js) after deduplication.
 
 // ─── PDL as job-change SOURCE ─────────────────────────────────────────────────
 

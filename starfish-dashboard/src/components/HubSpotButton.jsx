@@ -50,16 +50,9 @@ export default function HubSpotButton({ signalId, alreadyPushed, onPushed, bespo
     setErrorMsg(null)
 
     try {
-      const res = await api.post(`/api/signals/${signalId}/push-to-hubspot`)
-      if (res.status === 207) {
-        // Pushed to HubSpot but Airtable flag save failed — warn user, treat as pushed
-        // so they don't accidentally push the same contact twice
-        setErrorMsg('Pushed to HubSpot but the saved flag failed. Refresh to confirm.')
-        setState('pushed')
-      } else {
-        setState('pushed')
-        if (onPushed) onPushed()
-      }
+      await api.post(`/api/signals/${signalId}/push-to-hubspot`)
+      setState('pushed')
+      if (onPushed) onPushed()
     } catch (err) {
       // 422 = validation failure — update missing fields list from API response
       if (err.response?.status === 422 && err.response?.data?.missingFields) {

@@ -1,0 +1,57 @@
+{
+  "ranAt": "2026-11-09T15:38:17.116Z",
+  "mode": "APPLY",
+  "summary": {
+    "total": 115,
+    "created": 113,
+    "updated": 2,
+    "tag_only": 0,
+    "noop": 0,
+    "conflicts": 0,
+    "errors": 0,
+    "dryRun": false,
+    "flags": [],
+    "errorList": []
+  },
+  "rejected": [
+    {
+      "rowNumber": 4,
+      "reason": "no_email",
+      "raw": [
+        "Orange=Cole"
+      ]
+    },
+    {
+      "rowNumber": 5,
+      "reason": "no_email",
+      "raw": [
+        "Purple=Andrew"
+      ]
+    },
+    {
+      "rowNumber": 119,
+      "reason": "no_email",
+      "raw": [
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "rowNumber": 120,
+      "reason": "no_email",
+      "raw": [
+        "9/24/26"
+      ]
+    },
+    {
+      "rowNumber": 123,
+      "reason": "no_email",
+      "raw": [
+        "Harmon",
+        "Rozycki"
+      ]
+    }
+  ],
+  "duplicates": []
+}

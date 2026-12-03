@@ -43,12 +43,25 @@ function formatSignalDetails(signal) {
     return `${(signal.deal.type || '').replace(/_/g, ' ').toUpperCase()}: ${signal.company.name}` +
       (signal.deal.seller ? ` acquiring ${signal.deal.seller}` : '');
   }
+  if (signal.type === 'PE Acquisition') {
+    const acquiredCo = signal.acquired_company || signal.deal?.seller || '';
+    return `PE ACQUISITION: ${signal.company.name}` +
+      (acquiredCo ? ` acquiring ${acquiredCo}` : '');
+  }
   if (signal.type === 'Rebrand' && signal.rebrand) {
     return `${signal.company?.name || 'Company'} is rebranding` +
       (signal.rebrand.new_name ? ` to ${signal.rebrand.new_name}` : '') +
       (signal.rebrand.summary ? `. ${signal.rebrand.summary}` : '');
   }
-  return signal.brief || '(details not available)';
+  if (signal.type === 'IPO') {
+    const filingType = signal.raw_data?.filing_type || 'S-1';
+    const filingDate = signal.raw_data?.filing_date || signal.detected_date || 'Unknown date';
+    let d = `${filingType} filed by ${signal.company?.name || 'Company'} on ${filingDate}.`;
+    if (signal.raw_data?.cik)               d += ` CIK: ${signal.raw_data.cik}.`;
+    if (signal.raw_data?.ipo_expected_date) d += ` Expected IPO date: ${signal.raw_data.ipo_expected_date}.`;
+    return d;
+  }
+  return '(details not available)';
 }
 
 // ── Verification badge ────────────────────────────────────────────────────────
@@ -224,12 +237,18 @@ function buildSignalCard(signal) {
     company_name:   signal.company.name,
     signal_type:    signal.type,
     signal_details: formatSignalDetails(signal),
-    brief:          signal.brief,
+    brief:          signal.brief || '(Brief not available — signal may need re-processing)',
     industry:       signal.company.industry || 'Unknown',
     source_url:     signal.source_url || '#',
-    bespoke:        signal.bespoke === true,
-    bespoke_reason: signal.bespoke_reason || ''
+    bespoke:               signal.bespoke === true,
+    bespoke_reason:        signal.bespoke_reason || '',
+    _apollo_name_mismatch: signal._apollo_name_mismatch || false,
+    _research_reason:      signal._research_reason      || null,
   };
+
+  if (signal.type === 'PE Acquisition') {
+    card.pe_firm = signal.pe_firm || 'PE Firm';
+  }
 
   if (contacts.length > 0) {
     card.contacts       = contacts;
@@ -269,12 +288,34 @@ function buildBespokeCard(signal) {
 async function sendEmailWorkflow(deduplicatedSignals) {
   const today = getTodayStamp();
 
+  // Incomplete signals are held back: written to Airtable with "Incomplete, held" status
+  // but excluded from all email sections. Only a count line appears at the bottom of the digest.
+  const incompleteSignals  = deduplicatedSignals.filter(s => s._incomplete_held === true);
+  const actionableSignals  = deduplicatedSignals.filter(s => s._incomplete_held !== true);
+
   // Step 5.1: Separate bespoke signals first — they appear in their own section at the top
   // of the email and do NOT also appear in the HIGH/MEDIUM/LOW buckets.
-  const bespokeRaw    = deduplicatedSignals.filter(s => s.bespoke === true);
-  const nonBespokeRaw = deduplicatedSignals.filter(s => s.bespoke !== true);
+  // Work from actionableSignals only — incomplete signals are excluded from all sections.
+  const bespokeRaw = actionableSignals.filter(s => s.bespoke === true);
 
-  const bespokeCards  = bespokeRaw.map(s => buildBespokeCard(s));
+  // Any non-bespoke signal for the same company as a bespoke signal is also treated as
+  // bespoke — prevents a company appearing twice (once in Bespoke, once in HIGH/MEDIUM/LOW).
+  const bespokeCompanyNames = new Set(
+    bespokeRaw
+      .map(s => (s.company?.name || '').toLowerCase().trim())
+      .filter(n => n.length > 0)
+  );
+  const alsobespokeRaw = actionableSignals.filter(s =>
+    s.bespoke !== true &&
+    bespokeCompanyNames.size > 0 &&
+    bespokeCompanyNames.has((s.company?.name || '').toLowerCase().trim())
+  );
+  const nonBespokeRaw = actionableSignals.filter(s =>
+    s.bespoke !== true &&
+    !bespokeCompanyNames.has((s.company?.name || '').toLowerCase().trim())
+  );
+
+  const bespokeCards  = [...bespokeRaw, ...alsobespokeRaw].map(s => buildBespokeCard(s));
 
   // Build all non-bespoke cards, then split into "Ready to Contact" vs "Research Needed".
   // BSI signals where no contacts were found (bsi_contact_needed: true) go into their own
@@ -282,21 +323,36 @@ async function sendEmailWorkflow(deduplicatedSignals) {
   // the HIGH / MEDIUM / LOW priority buckets as before.
   const allCards = nonBespokeRaw.map(s => ({ ...buildSignalCard(s), _priority: s.priority }));
 
-  // A card needs research if no contacts were found for the signal
-  const needsResearch = c => c.contact_needed;
+  // A card needs research if no contacts were found, or if Apollo returned a mismatched company
+  const needsResearch = c => c.contact_needed || c._apollo_name_mismatch || !!c._research_reason;
   const readyCards          = allCards.filter(c => !needsResearch(c));
   const researchNeededCards = allCards.filter(c =>  needsResearch(c));
 
-  // Funding signals get their own section — pulled out before priority grouping
-  // so they don't also appear in HIGH/MEDIUM/LOW buckets.
-  const fundingCards   = readyCards.filter(c => c.signal_type === 'Funding');
-  const nonFunding     = readyCards.filter(c => c.signal_type !== 'Funding');
+  // Funding and PE Acquisition signals get their own sections — pulled out before
+  // priority grouping so they don't also appear in HIGH/MEDIUM/LOW buckets.
+  const fundingCards        = readyCards.filter(c => c.signal_type === 'Funding');
+  const peAcquisitionCards  = readyCards.filter(c => c.signal_type === 'PE Acquisition');
+  const nonFunding          = readyCards.filter(c => c.signal_type !== 'Funding' && c.signal_type !== 'PE Acquisition');
 
-  const highPriority   = nonFunding.filter(c => c._priority === 'HIGH');
-  const mediumPriority = nonFunding.filter(c => c._priority === 'MEDIUM');
-  const lowPriority    = nonFunding.filter(c => c._priority === 'LOW');
+  // Cards where every contact is LinkedIn-only (no email on any contact) cannot be acted on
+  // immediately — demote them from HIGH/MEDIUM to LOW so the email prioritises emailable leads.
+  const hasEmail = c => c.contacts?.some(ct => !ct.badge_no_email);
+  const highPriority   = nonFunding.filter(c => c._priority === 'HIGH'   &&  hasEmail(c));
+  const mediumPriority = nonFunding.filter(c => c._priority === 'MEDIUM' &&  hasEmail(c));
+  // Only demote HIGH/MEDIUM cards — LOW cards that are LinkedIn-only stay in LOW without duplication.
+  const linkedinOnly   = nonFunding.filter(c =>
+    (c._priority === 'HIGH' || c._priority === 'MEDIUM') &&
+    c.contacts?.length > 0 &&
+    !hasEmail(c)
+  );
+  const lowPriority    = [
+    ...nonFunding.filter(c => c._priority === 'LOW'),
+    ...linkedinOnly,
+  ];
 
-  console.log(`[Email] Signal breakdown — Bespoke: ${bespokeCards.length}, Funding: ${fundingCards.length}, HIGH: ${highPriority.length}, MED: ${mediumPriority.length}, LOW: ${lowPriority.length}, Research Needed: ${researchNeededCards.length}`);
+  if (alsobespokeRaw.length > 0) console.log(`[Email] Bespoke company suppression — ${alsobespokeRaw.length} extra signal(s) moved to Bespoke section`);
+  if (linkedinOnly.length > 0)  console.log(`[Email] LinkedIn-only demotion — ${linkedinOnly.length} card(s) demoted to LOW (no email contacts)`);
+  console.log(`[Email] Signal breakdown — Bespoke: ${bespokeCards.length}, Funding: ${fundingCards.length}, PE Acquisition: ${peAcquisitionCards.length}, HIGH: ${highPriority.length}, MED: ${mediumPriority.length}, LOW: ${lowPriority.length}, Research Needed: ${researchNeededCards.length}`);
 
   // Step 5.2: Load and populate template
   const templatePath = path.join(__dirname, '..', 'templates', 'email_template.html');
@@ -308,21 +364,24 @@ async function sendEmailWorkflow(deduplicatedSignals) {
 
   const templateData = {
     DATE:                    dateFormatted,
-    TOTAL_COUNT:             deduplicatedSignals.length,
+    TOTAL_COUNT:             actionableSignals.length,
+    INCOMPLETE_COUNT:        incompleteSignals.length,
     BESPOKE_COUNT:           bespokeCards.length,
     HIGH_COUNT:              highPriority.length,
     MEDIUM_COUNT:            mediumPriority.length,
     LOW_COUNT:               lowPriority.length,
-    FUNDING_COUNT:           fundingCards.length,
-    RESEARCH_NEEDED_COUNT:   researchNeededCards.length,
-    AIRTABLE_LINK:           airtableLink,
-    NO_SIGNALS:              deduplicatedSignals.length === 0,
-    BESPOKE_SIGNALS:         bespokeCards,
-    HIGH_SIGNALS:            highPriority,
-    MEDIUM_SIGNALS:          mediumPriority,
-    LOW_SIGNALS:             lowPriority,
-    FUNDING_SIGNALS:         fundingCards,
-    RESEARCH_NEEDED_SIGNALS: researchNeededCards
+    FUNDING_COUNT:            fundingCards.length,
+    PE_ACQUISITION_COUNT:     peAcquisitionCards.length,
+    RESEARCH_NEEDED_COUNT:    researchNeededCards.length,
+    AIRTABLE_LINK:            airtableLink,
+    NO_SIGNALS:               deduplicatedSignals.length === 0,
+    BESPOKE_SIGNALS:          bespokeCards,
+    HIGH_SIGNALS:             highPriority,
+    MEDIUM_SIGNALS:           mediumPriority,
+    LOW_SIGNALS:              lowPriority,
+    FUNDING_SIGNALS:          fundingCards,
+    PE_ACQUISITION_SIGNALS:   peAcquisitionCards,
+    RESEARCH_NEEDED_SIGNALS:  researchNeededCards
   };
 
   const emailHTML = juice(template(templateData)); // inline CSS for Gmail

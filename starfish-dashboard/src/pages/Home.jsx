@@ -229,7 +229,7 @@ export default function Home() {
             {[
               { value: '6',       label: 'Signal Sources' },
               { value: '5 AM EST', label: 'Daily Run Time' },
-              { value: '6',       label: 'Signal Types Tracked' },
+              { value: '10',      label: 'Signal Types Tracked' },
             ].map((stat, i) => (
               <div key={i} style={{ display: 'flex', alignItems: 'center' }}>
                 <div style={{ textAlign: 'center', padding: '0 24px' }}>
@@ -346,7 +346,7 @@ export default function Home() {
                 lineHeight: 1.2,
               }}
             >
-              Six intent signals. Detected every morning.
+              Ten intent signals. Detected every morning.
             </h2>
           </div>
 

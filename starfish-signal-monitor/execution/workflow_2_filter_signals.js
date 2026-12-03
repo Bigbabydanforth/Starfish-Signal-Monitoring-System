@@ -5,10 +5,13 @@ import { fileURLToPath as toPath } from 'url';
 import { dirname as dirOf, resolve } from 'path';
 
 import { enrichSignal, inferIndustry, classifyMaSignal } from './utils/claude_client.js';
-import { getTodayStamp } from './utils/date_helpers.js';
+import { getTodayStamp, getDateDaysAgo } from './utils/date_helpers.js';
+import { query } from './utils/airtable_client.js';
 import { formatRevenue, formatNumber, isGarbageName, sanitizeApiInput } from './utils/text_parsing.js';
 import { sendErrorAlert } from './utils/telegram_client.js';
 import { isTitleApproved, isTitleCSuite } from './workflow_4_save_to_airtable.js';
+import { isPEFirm } from '../data/pe_firms.js';
+import { getProofClients } from '../data/proof_clients.js';
 
 const __filename_w2 = toPath(import.meta.url);
 const __dirname_w2 = dirOf(__filename_w2);
@@ -86,15 +89,17 @@ function isJobChangeArticle(signal) {
 //   A3 (funding) before A4 (job change) — "New CFO joins after $50M raise" → Funding not Job Change
 // Only mutates signal.type — never discards or duplicates the signal.
 
-// A2: Rebrand reclassification keywords — mirrors workflow_1 MediaStack queries
-// and backfill_rebrand_signals.js so all three sources stay in sync.
+// A2: Rebrand reclassification keywords — only explicit rebrand language.
+// Broad terms like 'brand identity', 'brand refresh', 'visual identity' were removed because
+// they fire on funding and product stories ("raised to fund brand identity overhaul").
+// Only terms that unambiguously signal a company-level name/identity change are kept.
 const REBRAND_KEYWORDS = [
   'rebrand', 'rebranding', 'rebranded',
-  'brand refresh', 'brand launch', 'brand identity',
-  'brand repositioning', 'new brand', 'new logo',
-  'new name', 'renamed to', 'name change',
-  'identity refresh', 'visual identity',
-  'brand overhaul', 'brand transformation', 'brand redesign',
+  'renamed', 'renamed to',
+  'new name',
+  'new logo',
+  'new brand identity',
+  'name change',
 ];
 
 const FUNDING_KEYWORDS = [
@@ -160,6 +165,80 @@ const APPOINTMENT_TITLE_KEYWORDS = [
   'director of communications', 'communications director',
 ];
 
+/**
+ * reclassifyPEAcquisitions()
+ * Scans M&A Activity signals and reclassifies any deal where the acquirer
+ * matches a known PE firm as 'PE Acquisition'.
+ *
+ * This runs AFTER M&A signals are enriched by Claude (which adds the
+ * acquired_company, deal type, and acquirer to the signal object).
+ * It also runs on PredictLeads raw signals before Claude enrichment if
+ * acquirer data is available in the raw signal object.
+ *
+ * @param {object[]} signals
+ * @returns {object[]}
+ */
+function reclassifyPEAcquisitions(signals) {
+  let reclassified = 0;
+
+  for (const signal of signals) {
+    // Only check M&A Activity signals — leave everything else alone
+    if (signal.type !== 'M&A Activity' && signal.signal_type !== 'M&A Activity') continue;
+
+    // Extract acquirer name — check explicit fields first, then check if signal.company
+    // itself is the PE firm (PredictLeads raw events often set the acquirer as signal.company.name
+    // with the target in signal.deal.seller).
+    const acquirer = signal.acquirer_name
+      || signal.deal?.buyer
+      || signal.deal?.acquirer
+      || signal.acquirer
+      || signal.acquiring_company
+      || signal.acquirer_company           // SEC EDGAR 8-K M&A signals use this field name
+      || (isPEFirm(signal.company?.name || signal.company_name) ? (signal.company?.name || signal.company_name) : null)
+      || signal.raw_data?.buyer
+      || signal.raw_data?.acquirer_name
+      || null;
+
+    if (!acquirer) continue; // No acquirer info — cannot determine if PE
+
+    if (isPEFirm(acquirer)) {
+      signal.acquirer_name    = acquirer;
+      signal.acquirer_pe_firm = acquirer; // Airtable field name
+
+      // If the PE firm was the signal company, ensure acquired_company is set from deal.seller
+      if (!signal.acquired_company && signal.deal?.seller) {
+        signal.acquired_company = signal.deal.seller;
+      }
+
+      // acquired_company_industry comes from the M&A enrichment step (maVerifyOne at step 2.7).
+      // It reflects the ACQUIRED company's industry — correct for proof client selection.
+      // Do NOT overwrite with the PE firm's industry.
+      const acquiredIndustry = signal.acquired_company_industry || null;
+      signal.acquired_company_industry = acquiredIndustry;
+
+      // Resolve proof clients from the ACQUIRED company's industry — never the PE firm's.
+      signal.proof_clients = acquiredIndustry ? getProofClients(acquiredIndustry) : '';
+
+      signal.type        = 'PE Acquisition';
+      signal.signal_type = 'PE Acquisition';
+      signal.pe_firm     = acquirer; // Preserves {{PEFirm}} token in email template
+
+      // Bespoke flag: $1B+ revenue acquired companies get manual outreach
+      if (signal.acquired_company_revenue && signal.acquired_company_revenue >= 1_000_000_000) {
+        signal.bespoke        = true;
+        signal.bespoke_reason = `PE acquisition of ${signal.acquired_company || 'company'} (${acquirer}) — $1B+ revenue company`;
+      }
+
+      console.log(`[PE Reclassify] ${signal.acquired_company || signal.company?.name || signal.company_name} → PE Acquisition (acquirer: ${signal.acquirer_name}, acquired industry: ${acquiredIndustry})`);
+
+      reclassified++;
+    }
+  }
+
+  console.log(`[Reclassify] PE Acquisitions identified: ${reclassified}`);
+  return signals;
+}
+
 function reclassifyNewsPressSignals(signals) {
   let rebrandCount   = 0;
   let fundingCount   = 0;
@@ -174,8 +253,15 @@ function reclassifyNewsPressSignals(signals) {
       signal.brief                || '',
     ].join(' ').toLowerCase();
 
-    // A2: rebrand keywords — runs first, genuine rebrands rarely contain funding language
-    if (REBRAND_KEYWORDS.some(kw => fullText.includes(kw))) {
+    // headlineText: only the article's own words — excludes the Claude-generated brief
+    // so the rebrand check fires on explicit source language, not an inferred summary.
+    const headlineText = [
+      signal.article?.title       || '',
+      signal.article?.description || '',
+    ].join(' ').toLowerCase();
+
+    // A2: rebrand keywords — must appear in the article headline or description, not inferred
+    if (REBRAND_KEYWORDS.some(kw => headlineText.includes(kw))) {
       console.log(`[Reclassify] News/Press → Rebrand: "${signal.company?.name}"`);
       signal.type = 'Rebrand';
       rebrandCount++;
@@ -416,6 +502,9 @@ function passesCompanySizeFilter(signal) {
 
   // Rebrand signals are always valuable — bypass size filter entirely
   if (signal.type === 'Rebrand') return true;
+
+  // SEC EDGAR: public companies filing with the SEC always qualify — skip revenue filter
+  if (signal.source === 'SEC EDGAR') return true;
 
   const revenue = signal.company?.revenue || 0;
   const fundingStage = (signal.company?.funding_stage || '').toLowerCase().trim();
@@ -870,6 +959,14 @@ function buildPromptVars(signal) {
     if (!signalDetails.trim()) {
       signalDetails = `${signal.company.name} received financing / funding round.`;
     }
+  } else if (signal.type === 'IPO') {
+    signalDetails = `${signal.company.name} has filed for an IPO`;
+    if (signal.ipo_expected_date) signalDetails += ` (expected: ${signal.ipo_expected_date})`;
+    if (signal.company.industry) signalDetails += `. Industry: ${signal.company.industry}`;
+    signalDetails += '.';
+  } else if (signal.type === 'Competitive Arena') {
+    signalDetails = `${signal.company.name} has filed an SEC report (10-K or 10-Q) with content relevant to competitive positioning in Starfish's market.`;
+    if (signal.company.industry) signalDetails += ` Industry: ${signal.company.industry}.`;
   }
 
   // For Job Change signals the person is already known; for News/Press the contact
@@ -896,6 +993,37 @@ function buildPromptVars(signal) {
     CONTACT_EMAIL: contactEmail || 'Not available',
     CONTACT_TITLE: contactTitle || 'Not available'
   };
+}
+
+// ── CA-specific Airtable suppression checks ───────────────────────────────────
+// Used only for Competitive Arena signals — other signal types use workflow_3 dedup.
+//
+// options:
+//   company_name    {string}  — required
+//   days            {number}  — look-back window
+//   signal_type     {string}  — optional; omit to check ALL signal types (cross-type dedup)
+//   ca_mode_filter  {string}  — optional; 'Live' to exclude Shadow records from count
+//
+// Returns true if a matching record exists (caller should skip the signal).
+// Returns false if no match or on Airtable error (fail-open — never blocks a signal on error).
+async function checkAirtableForRecentSignal({ company_name, days, signal_type, ca_mode_filter, exclude_ca_shadow }) {
+  try {
+    const since = getDateDaysAgo(days);
+    const conditions = [
+      `IS_AFTER({Date Detected}, '${since}')`,
+      `{Company Name} = "${company_name.replace(/"/g, '\\"')}"`,
+    ];
+    if (signal_type)      conditions.push(`{Signal Type} = "${signal_type}"`);
+    if (ca_mode_filter)   conditions.push(`{CA Mode} = "${ca_mode_filter}"`);
+    if (exclude_ca_shadow) conditions.push(`NOT(AND({Signal Type} = "Competitive Arena", LOWER({CA Mode}) = "shadow"))`);
+
+    const formula = conditions.length === 1 ? conditions[0] : `AND(${conditions.join(', ')})`;
+    const records = await query({ filterByFormula: formula, fields: ['Company Name'], maxRecords: 1 });
+    return records.length > 0;
+  } catch (err) {
+    console.warn(`[CA Suppression] Airtable check failed for "${company_name}" — failing open: ${err.message}`);
+    return false; // fail-open: never block a signal because of an Airtable error
+  }
 }
 
 // --- Main Workflow ---
@@ -998,6 +1126,12 @@ async function filterSignals(allSignals) {
   // Funding articles → pass through untouched.
   // Job change articles → enrich with Apollo to check company revenue + confirm US HQ.
   async function newsJobCheckOne(signal) {
+    // Drop News/Press and Funding signals with no usable article content
+    if ((signal.type === 'News/Press' || signal.type === 'Funding') &&
+        !signal.article?.title && !signal.article?.description) {
+      console.log(`  [NewsJobCheck] ❌ ${signal.company?.name} — no article content (title + description both empty) — dropping`);
+      return { signal, keep: false };
+    }
     if (signal.type !== 'News/Press') return { signal, keep: true };
     if (!isJobChangeArticle(signal)) return { signal, keep: true };
 
@@ -1064,6 +1198,19 @@ async function filterSignals(allSignals) {
   async function maVerifyOne(signal) {
     if (signal.type !== 'M&A Activity') return { signal, keep: true };
     if (FUNDING_DEAL_TYPES.has(signal.deal?.type)) return { signal, keep: true };
+
+    // Drop M&A signals where the deal object has no type — these render as "(M&A Activity — deal data missing)"
+    // in the digest and carry no actionable information for the team.
+    if (!signal.deal?.type) {
+      const hasParties = !!(signal.acquired_company || signal.deal?.seller || signal.acquirer_name || signal.acquirer_company);
+      if (!hasParties) {
+        console.log(`  [M&A Revenue] ❌ ${signal.company.name} — no deal type and no parties identified — dropping`);
+        return { signal, keep: false };
+      }
+      // Has party names but no deal type — build a minimal deal so it displays correctly
+      signal.deal = signal.deal || {};
+      signal.deal.type = 'acquires';
+    }
 
     console.log(`  [M&A Revenue] Checking ${signal.company.name}...`);
     const acquirerData = await enrichMaCached(signal.company.name, signal.company.website);
@@ -1255,6 +1402,61 @@ async function filterSignals(allSignals) {
     });
 
     console.log(`[Reclassify/M&A] Complete — ${maReclassified} signal(s) reclassified as M&A Activity`);
+  }
+
+  // Step 2.10c: PE Acquisition reclassification — runs after all M&A reclassification
+  // so it catches both PredictLeads M&A signals and News/Press → M&A reclassified signals.
+  reclassifyPEAcquisitions(enrichedSignals);
+
+  // Step 2.10d: Competitive Arena suppression checks
+  // Runs before workflow_3 dedup to avoid persisting signals that would be suppressed anyway.
+  //
+  // D6 — cross-type 30-day overlap: if this company has ANY signal of any type in the last
+  // 30 days, skip CA enrollment. Checked without a signal_type filter.
+  //
+  // 119-day live suppression: only Live CA enrollments suppress future CA.
+  // Shadow records (CA_MODE=shadow) must NOT block a company from going live later.
+  // NOTE: Requires a {CA Mode} field in the Airtable Signals table — add before enabling live mode.
+  const caSignalsToCheck = enrichedSignals.filter(s => s.type === 'Competitive Arena' || s.signal_type === 'Competitive Arena');
+  if (caSignalsToCheck.length > 0) {
+    const suppressedKeys = new Set();
+    for (const signal of caSignalsToCheck) {
+      const companyName = signal.company?.name || signal.company_name || '';
+      if (!companyName) continue;
+      const key = signal.raw_data?.accession_no || signal.accession_no || companyName;
+
+      // D6: cross-type 30-day dedup — exclude CA Shadow records so they don't block future live enrollment
+      const hasRecentAny = await checkAirtableForRecentSignal({ company_name: companyName, days: 30, exclude_ca_shadow: true });
+      if (hasRecentAny) {
+        console.log(`[Workflow 2] CA D6: "${companyName}" has a signal in the 30-day window — skipping CA`);
+        suppressedKeys.add(key);
+        continue;
+      }
+
+      // 119-day live-only suppression
+      const hasLiveCA = await checkAirtableForRecentSignal({
+        company_name:   companyName,
+        signal_type:    'Competitive Arena',
+        days:           119,
+        ca_mode_filter: 'Live',
+      });
+      if (hasLiveCA) {
+        console.log(`[Workflow 2] CA suppression (119d live): "${companyName}" already live-enrolled — skipping CA`);
+        suppressedKeys.add(key);
+      }
+    }
+
+    if (suppressedKeys.size > 0) {
+      const before = enrichedSignals.length;
+      enrichedSignals.splice(0, enrichedSignals.length,
+        ...enrichedSignals.filter(s => {
+          if (s.type !== 'Competitive Arena' && s.signal_type !== 'Competitive Arena') return true;
+          const key = s.raw_data?.accession_no || s.accession_no || s.company?.name || s.company_name || '';
+          return !suppressedKeys.has(key);
+        })
+      );
+      console.log(`[Workflow 2] CA suppression removed ${before - enrichedSignals.length} signal(s)`);
+    }
   }
 
   // Step 2.11: Save

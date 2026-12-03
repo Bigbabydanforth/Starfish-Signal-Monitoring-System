@@ -175,6 +175,7 @@ export async function pushPendingSignals({ dryRun = false } = {}) {
       .select({
         filterByFormula: filterFormula,
         sort: [{ field: 'Date Detected', direction: 'asc' }],
+        maxRecords: 500,
       })
       .all();
   } catch (err) {

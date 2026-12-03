@@ -11,6 +11,9 @@ export const SIGNAL_TYPES = [
   'News/Press',
   'Rebrand',
   'Funding',
+  'IPO',
+  'Competitive Arena',
+  'PE Acquisition',
 ]
 
 export const PRIORITIES = ['HIGH', 'MEDIUM', 'LOW']

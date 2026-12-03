@@ -6,9 +6,11 @@
  *   OPEN     — API is failing, all calls are skipped until reset timeout
  *   HALF_OPEN — one probe call is allowed; success → CLOSED, failure → OPEN again
  *
- * Only trips on network errors and HTTP 5xx responses.
- * 401 (config issue) and 429 (rate limit) do NOT trip the circuit — they are
- * transient/billing issues, not outages.
+ * Trips on network errors, HTTP 5xx, AND HTTP 401 (token revoked).
+ * 401 is NOT transient — a revoked token will fail every call indefinitely.
+ * Callers MUST call recordFailure() for 401 so the circuit trips after 3 failures
+ * and blocks further calls rather than silently returning empty results.
+ * 429 (rate limit) does NOT trip the circuit — it is temporary and self-resolving.
  *
  * Failure threshold : 3 consecutive failures
  * Reset timeout     : 5 minutes
@@ -57,8 +59,9 @@ class CircuitBreaker {
   }
 
   /**
-   * Call after a failure that indicates the API may be down.
-   * Do NOT call for 401 (config) or 429 (rate limit) — only for network errors and 5xx.
+   * Call after a failure that indicates the API is unavailable or misconfigured.
+   * MUST be called for: network errors, 5xx responses, and 401 (token revoked).
+   * Do NOT call for 429 (rate limit) — that is temporary and self-resolving.
    * @param {string} reason  Short error description, logged when the circuit trips.
    */
   recordFailure(reason) {

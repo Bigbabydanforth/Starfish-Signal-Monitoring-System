@@ -1,15 +1,22 @@
 import 'dotenv/config';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname  = dirname(__filename);
+const TMP_DIR    = join(__dirname, '../.tmp');
 
 import { fetchApolloSignals, fetchPDLSignals, fetchMediaStackSignals, fetchPredictLeadsSignals, fetchNewsAPISignals } from './utils/api_clients.js';
 import { fetchAudienceLabSignals, saveCursor } from './utils/audiencelab_client.js';
 import { getTodayStamp } from './utils/date_helpers.js';
+import { fetchSECSignals } from '../data/sec_edgar.js';
+import { detectCompetitiveArenaSignals } from '../data/competitive_arena_detector.js';
 
 async function fetchSignals() {
   const today = getTodayStamp();
 
-  if (!fs.existsSync('.tmp')) fs.mkdirSync('.tmp', { recursive: true });
+  if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 
   let apolloSignals         = [];
   let pdlSignals            = [];
@@ -28,7 +35,7 @@ async function fetchSignals() {
       onSuccess: (res) => { apolloSignals = res; },
       onFailure: (err) => {
         console.error('[Apollo] API call failed:', err.message);
-        fs.appendFileSync(`.tmp/error_log_${today}.txt`,
+        fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
           `[${new Date().toISOString()}] Apollo API failed: ${err.message}\n`);
       }
     },
@@ -38,7 +45,7 @@ async function fetchSignals() {
       onSuccess: (res) => { pdlSignals = res.signals; pdlPagination = res.pdlPagination; },
       onFailure: (err) => {
         console.error('[PDL Source] API call failed:', err.message);
-        fs.appendFileSync(`.tmp/error_log_${today}.txt`,
+        fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
           `[${new Date().toISOString()}] PDL Source failed: ${err.message}\n`);
       }
     },
@@ -48,7 +55,7 @@ async function fetchSignals() {
       onSuccess: (res) => { mediaStackSignals = res; },
       onFailure: (err) => {
         console.error('[MediaStack] API call failed:', err.message);
-        fs.appendFileSync(`.tmp/error_log_${today}.txt`,
+        fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
           `[${new Date().toISOString()}] MediaStack API failed: ${err.message}\n`);
       }
     },
@@ -65,7 +72,7 @@ async function fetchSignals() {
       },
       onFailure: (err) => {
         console.error('[PredictLeads] API call failed:', err.message);
-        fs.appendFileSync(`.tmp/error_log_${today}.txt`,
+        fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
           `[${new Date().toISOString()}] PredictLeads API failed: ${err.message}\n`);
       }
     },
@@ -75,7 +82,7 @@ async function fetchSignals() {
       onSuccess: (res) => { newsApiSignals = res; },
       onFailure: (err) => {
         console.error('[NewsAPI] API call failed:', err.message);
-        fs.appendFileSync(`.tmp/error_log_${today}.txt`,
+        fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
           `[${new Date().toISOString()}] NewsAPI failed: ${err.message}\n`);
       }
     },
@@ -85,7 +92,7 @@ async function fetchSignals() {
       onSuccess: (res) => { audienceLabSignals = res.signals; audienceLabPendingCursor = res.pendingCursor; },
       onFailure: (err) => {
         console.error('[AudienceLab] API call failed:', err.message);
-        fs.appendFileSync(`.tmp/error_log_${today}.txt`,
+        fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
           `[${new Date().toISOString()}] AudienceLab failed: ${err.message}\n`);
       }
     }
@@ -110,9 +117,52 @@ async function fetchSignals() {
     ...audienceLabSignals
   ];
 
-  fs.writeFileSync(`.tmp/combined_raw_${today}.json`, JSON.stringify(allSignals, null, 2));
-
   console.log(`[Combined] Total: ${allSignals.length} (Apollo: ${apolloSignals.length}, PDL: ${pdlSignals.length}, MediaStack: ${mediaStackSignals.length}, PredictLeads: ${predictLeadsSignals.length}, NewsAPI: ${newsApiSignals.length}, AudienceLab: ${audienceLabSignals.length})`);
+
+  // --- SEC EDGAR signals (fetchSECSignals classifies internally) ---
+  // Wrapped in its own try/catch — a failure here must not kill Workflows 2-4.
+  let secSignals = [];
+  let rawSECFilings = [];
+  let secRunErrors = [];
+  let caSignals = [];
+  let caCounters = {};
+  try {
+    console.log('[Workflow 1] Fetching SEC EDGAR filings...');
+    ({ signals: secSignals, rawFilings: rawSECFilings, runErrors: secRunErrors } = await fetchSECSignals());
+    allSignals.push(...secSignals);
+    console.log(`[Workflow 1] Added ${secSignals.length} SEC signals to pipeline`);
+  } catch (secErr) {
+    console.error(`[Workflow 1] SEC EDGAR fetch failed — skipping: ${secErr.message}`);
+    fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
+      `[${new Date().toISOString()}] SEC EDGAR failed: ${secErr.message}\n`);
+    try {
+      const { sendErrorAlert } = await import('./utils/telegram_client.js');
+      await sendErrorAlert(`[Workflow 1] SEC EDGAR failed: ${secErr.message}`);
+    } catch (_) { /* telegram failure must not crash pipeline */ }
+  }
+
+  // --- Competitive Arena detection (separate pass, runs after classifier) ---
+  // IMPORTANT: Keep sequential — no Promise.all. The detector fetches EDGAR URLs internally.
+  try {
+    console.log('[Workflow 1] Running Competitive Arena detector...');
+    const classifierAccessions = new Set(
+      secSignals.map(s => s.raw_data?.accession_no).filter(Boolean)
+    );
+    ({ signals: caSignals, counters: caCounters } = await detectCompetitiveArenaSignals(
+      rawSECFilings,
+      classifierAccessions
+    ));
+    if (caSignals.length > 0) {
+      console.log(`[Workflow 1] CA Detector fired ${caSignals.length} signal(s) (mode: ${process.env.CA_MODE || 'shadow'})`);
+      allSignals.push(...caSignals);
+    }
+  } catch (caErr) {
+    console.error(`[Workflow 1] Competitive Arena detector failed — skipping: ${caErr.message}`);
+    fs.appendFileSync(`${TMP_DIR}/error_log_${today}.txt`,
+      `[${new Date().toISOString()}] CA Detector failed: ${caErr.message}\n`);
+  }
+
+  fs.writeFileSync(`${TMP_DIR}/combined_raw_${today}.json`, JSON.stringify(allSignals, null, 2));
 
   if (allSignals.length === 0) {
     try {
@@ -121,7 +171,17 @@ async function fetchSignals() {
     } catch (_) { /* alert failure must never crash the pipeline */ }
   }
 
-  return { signals: allSignals, audienceLabPendingCursor, pdlPagination };
+  return {
+    signals: allSignals,
+    audienceLabPendingCursor,
+    pdlPagination,
+    // Bundled for workflow_4 to write one SEC run log entry after CA detection completes
+    secRunLogData: {
+      filingsFetched: rawSECFilings.length,
+      runErrors:      secRunErrors || [],
+      caCounters,
+    },
+  };
 }
 
 export default fetchSignals;
@@ -131,7 +191,7 @@ export default fetchSignals;
 // Saves individual raw files per source + combined_raw_test.json to .tmp/
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   (async () => {
-    if (!fs.existsSync('.tmp')) fs.mkdirSync('.tmp', { recursive: true });
+    if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 
     let apolloSignals       = [];
     let pdlSignals          = [];
@@ -189,7 +249,27 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       ...audienceLabSignals
     ];
 
-    fs.writeFileSync('.tmp/combined_raw_test.json', JSON.stringify(combined, null, 2));
+    // --- SEC EDGAR signals (fetchSECSignals classifies internally) ---
+    console.log('[Workflow 1] Fetching SEC EDGAR filings...');
+    let rawSECFilingsTest = [];
+    try {
+      const { signals: secSignals, rawFilings } = await fetchSECSignals();
+      rawSECFilingsTest = rawFilings;
+      combined.push(...secSignals);
+      console.log(`[Workflow 1] Added ${secSignals.length} SEC signals to pipeline`);
+
+      // CA detector
+      const classifierAccessions = new Set(secSignals.map(s => s.raw_data?.accession_no).filter(Boolean));
+      const { signals: caSignals } = await detectCompetitiveArenaSignals(rawSECFilingsTest, classifierAccessions);
+      if (caSignals.length > 0) {
+        console.log(`[Workflow 1] CA Detector fired ${caSignals.length} signal(s) (mode: ${process.env.CA_MODE || 'shadow'})`);
+        combined.push(...caSignals);
+      }
+    } catch (err) {
+      console.error('[SEC EDGAR] fetch failed:', err.message);
+    }
+
+    fs.writeFileSync(`${TMP_DIR}/combined_raw_test.json`, JSON.stringify(combined, null, 2));
 
     console.log('\n=== Workflow 1 Test Results ===');
     console.log(`Apollo:        ${apolloSignals.length} signals`);
@@ -200,7 +280,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.log(`AudienceLab:   ${audienceLabSignals.length} signals`);
     console.log(`Combined:      ${combined.length} total`);
     const stamp = getTodayStamp();
-    console.log(`\nFiles written to .tmp/:`);
+    console.log(`\nFiles written to ${TMP_DIR}/:`);
     console.log(`  apollo_raw_${stamp}.json`);
     console.log(`  pdl_raw_${stamp}.json`);
     console.log(`  mediastack_raw_${stamp}.json`);

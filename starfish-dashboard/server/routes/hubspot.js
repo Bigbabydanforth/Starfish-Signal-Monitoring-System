@@ -122,7 +122,13 @@ router.post('/signals/:id/push-contact', async (req, res) => {
     abGroup:      signal.ab_test_group === 'claude' ? 'claude' : 'starfish',
   }
 
-  const pushResult = await pushSignalToHubSpot(signal, contact, id)
+  let pushResult
+  try {
+    pushResult = await pushSignalToHubSpot(signal, contact, id)
+  } catch (err) {
+    console.error(`[POST push-contact] pushSignalToHubSpot threw: ${err.message}`)
+    return res.status(500).json({ success: false, error: 'HubSpot push failed. Try again.' })
+  }
 
   if (pushResult.success || pushResult.reason === 'already_exists') {
     console.log(`[POST push-contact] ✓ ${contactEmail} pushed (signal: ${id})`)
@@ -194,7 +200,13 @@ router.post('/signals/:id/push-to-hubspot', async (req, res) => {
     abGroup:      signal.ab_test_group === 'claude' ? 'claude' : 'starfish',
   }
 
-  const pushResult = await pushSignalToHubSpot(signal, contact)
+  let pushResult
+  try {
+    pushResult = await pushSignalToHubSpot(signal, contact)
+  } catch (err) {
+    console.error(`[POST push-to-hubspot] pushSignalToHubSpot threw: ${err.message}`)
+    return res.status(500).json({ success: false, error: 'HubSpot push failed. Try again.' })
+  }
 
   // ── Step 5: Handle result ─────────────────────────────────────────────────
   if (pushResult.success || pushResult.reason === 'already_exists') {

@@ -19,8 +19,9 @@ async function sendTelegramMonitoring(deduplicatedSignals, airtableCount, emailS
     const high    = deduplicatedSignals.filter(s => s.priority === 'HIGH');
     const medium  = deduplicatedSignals.filter(s => s.priority === 'MEDIUM');
     const low     = deduplicatedSignals.filter(s => s.priority === 'LOW');
-    const funding = deduplicatedSignals.filter(s => s.type === 'Funding');
-    const bespoke = deduplicatedSignals.filter(s => s.bespoke === true);
+    const funding        = deduplicatedSignals.filter(s => s.type === 'Funding');
+    const peAcquisitions = deduplicatedSignals.filter(s => s.type === 'PE Acquisition');
+    const bespoke        = deduplicatedSignals.filter(s => s.bespoke === true);
 
     let message = `🎯 Starfish Daily Run - ${esc(date)}\n\n`;
     message += `📊 Signals Detected: ${deduplicatedSignals.length}\n`;
@@ -28,6 +29,9 @@ async function sendTelegramMonitoring(deduplicatedSignals, airtableCount, emailS
     message += `🟡 Medium Priority: ${medium.length}\n`;
     message += `⚪ Low Priority: ${low.length}\n`;
     message += `💰 Funding: ${funding.length}\n`;
+    if (peAcquisitions.length > 0) {
+      message += `🏢 PE Acquisitions: ${peAcquisitions.length}\n`;
+    }
     if (bespoke.length > 0) {
       message += `⚠️ Bespoke (manual): ${bespoke.length}\n`;
     }

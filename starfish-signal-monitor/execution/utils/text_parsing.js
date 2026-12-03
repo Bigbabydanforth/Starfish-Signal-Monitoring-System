@@ -224,10 +224,21 @@ const GARBAGE_PATTERNS = [
   /\bclass period\b/i,      // "Class Period" — securities litigation term, not a company
   /\s\/\s/,                  // "AT&T Stadium / Stars" — slash-separated article fragment, not a company name
   /^[A-Z]{1,2}$/,           // Single/double uppercase letter abbreviations like "WH", "AB" — not real company names
+  // News-headline verb phrases that indicate the "name" is actually an article title
+  /\bships\b/i,              // "Meta Ships Muse Wonder, Jev" — "ships" as a product-launch verb
+  /\bbacked startup\b/i,     // "Pantera Capital-backed startup Fission" — VC-announcement headline
+  /^startup\s/i,             // "Startup Abby Care" — starts with the word "Startup"
+  /^home ranked\b/i,         // "Home Ranked No X in…" — list-article headline fragment
+  /\boffers? to\b/i,         // "Company Offers to Buy…" — M&A headline verb
+  /\bnamed one of\b/i,       // "Company Named One of…" — award/list headline
+  /\bappoints?\b/i,          // "Company Appoints New CEO" — personnel announcement
 ];
 
 function isGarbageName(name) {
   if (!name || name.trim().length < 2) return true;
+  // Very long names (>60 chars with 5+ words) are almost always article headline fragments
+  const trimmed = name.trim();
+  if (trimmed.length > 60 && trimmed.split(/\s+/).length >= 5) return true;
   return GARBAGE_PATTERNS.some(p => p.test(name));
 }
 

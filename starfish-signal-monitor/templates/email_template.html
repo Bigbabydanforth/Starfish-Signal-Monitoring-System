@@ -411,6 +411,43 @@
       </div>
       {{/if}}
 
+      <!-- PE Acquisition Signals -->
+      {{#if PE_ACQUISITION_SIGNALS}}
+      <div class="priority-section" style="border-top: 3px solid #1A5C3A; margin-top: 24px;">
+        <h3 style="color:#1A5C3A; border-bottom: 2px solid #1A5C3A; padding-bottom: 8px;">🏦 PE Acquisition Signals</h3>
+        <p style="font-size:13px;color:#555;margin:0 0 12px 0;">Private equity acquisitions — high-value brand transformation opportunity. David handles outreach.</p>
+        {{#each PE_ACQUISITION_SIGNALS}}
+        <div class="signal-card" style="border-left: 4px solid #1A5C3A;">
+          {{#if bespoke}}<div style="background:#E8673A;color:#ffffff;font-size:11px;font-weight:700;padding:6px 12px;margin-bottom:10px;border-radius:4px;letter-spacing:0.05em;">&#x26A0; BESPOKE — Manual outreach required. Do not enroll in sequence. Assign to David.{{#if bespoke_reason}}<br><span style="font-weight:400;font-size:11px;">{{bespoke_reason}}</span>{{/if}}</div>{{/if}}
+          <div class="signal-header">
+            <div class="company-name">{{company_name}}</div>
+            <span class="priority-badge" style="background:#1A5C3A;">PE ACQUISITION</span>
+          </div>
+          <div class="signal-type">Acquirer: {{pe_firm}}</div>
+          <div class="signal-details">{{signal_details}}</div>
+          <div class="signal-brief">{{brief}}</div>
+          <div class="signal-meta">
+            {{#if contacts}}
+            <div class="contacts-list">
+              <strong>Contacts ({{contacts_count}} found):</strong><br>
+              {{#each contacts}}<div class="contact-row">{{#if day}}<span style="display:inline-block;background:#1A5C3A;color:#ffffff;font-size:11px;font-weight:600;padding:2px 8px;border-radius:3px;margin-right:6px;">DAY {{day}}</span>{{/if}}<strong>{{name}}</strong>, {{title}} — {{contact_str}}{{#if badge_verified}} <span class="verif-verified">✓ verified</span>{{/if}}{{#if badge_unverified}} <span class="verif-unverified">⚠ unverified</span>{{/if}}{{#if badge_no_email}} <span class="verif-no-email">✗ no email</span>{{/if}}</div>{{/each}}
+            </div>
+            {{else if contact_needed}}
+            <div class="contact-needed-block">
+              <strong>⚠️ Contact Needed</strong><br>
+              No marketing contact identified in Apollo or Hunter.<br>
+              {{#if company_website}}<strong>Company website:</strong> <a href="{{company_website}}">{{company_website}}</a><br>{{/if}}
+              <em>Recommended: Search LinkedIn for CMO, VP Marketing, or Head of Brand at {{company_name}}</em>
+            </div>
+            {{/if}}
+            <strong>Industry:</strong> {{industry}}<br>
+            <strong>Source:</strong> <a href="{{source_url}}">View Details</a>
+          </div>
+        </div>
+        {{/each}}
+      </div>
+      {{/if}}
+
       <!-- MEDIUM Priority Signals -->
       {{#if MEDIUM_SIGNALS}}
       <div class="priority-section medium">
@@ -523,6 +560,13 @@
       {{/if}}
 
     </div>
+
+    {{#if INCOMPLETE_COUNT}}
+    <!-- Incomplete held count line — one line only, no detail -->
+    <div style="text-align:center;padding:12px 20px;font-size:12px;color:#999;border-top:1px solid #E9ECEF;">
+      {{INCOMPLETE_COUNT}} signal(s) held as Incomplete — no resolvable domain after enrichment. Saved to Airtable with status "Incomplete, held".
+    </div>
+    {{/if}}
 
     <!-- Footer -->
     <div class="footer">

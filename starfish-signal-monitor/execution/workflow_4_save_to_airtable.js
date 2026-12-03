@@ -39,6 +39,7 @@ import { extractDomain, findEmailWithApollo, findEmailWithHunterPerson, findEmai
 import { pushSignalToHubSpot, assignAbGroup } from '../hubspot/pushSignalToHubSpot.js';
 import { generateClaudeEmails } from '../hubspot/generateClaudeEmails.js';
 import { SENDER_CONFIGS } from '../hubspot/sequenceRouting.js';
+import { writeSecRunLog } from '../data/sec_edgar.js';
 import { findBroadcastContacts, getSendDay } from './utils/broadcast_contacts.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -358,6 +359,22 @@ const REJECTED_TITLE_WORDS = [
   // Liaison / staff roles
   'executive liaison',        // "Executive Liaison" — support/coordination, not a decision-maker
   'chief of staff',           // "Chief of Staff" — operational support role
+  // Geology / earth science roles — not marketing decision-makers
+  'geology',                  // "VP of Geology" — earth science/mining ops
+  'geological',               // "VP Geological Operations"
+  'geologist',                // "Senior Geologist" — individual contributor
+  // Regulatory / pharmacology — compliance and science roles, not brand leadership
+  'regulatory',               // "VP Regulatory Affairs", "Head of Regulatory"
+  'pharmacology',             // "VP Pharmacology" — pharma science ops
+  // People leadership titles not caught by 'chief people' / 'people operations' / 'people partner'
+  'vp people',                // "VP People" — direct form without preposition
+  'svp people',               // "SVP People"
+  'evp people',               // "EVP People"
+  'of people',                // "VP of People", "SVP of People", "Head of People" — prepositional form
+  // Executive assistant / admin support — not brand decision-makers
+  'executive assistant',      // "Executive Assistant to the CEO"
+  'assistant to ',            // "Assistant to the President" — trailing space avoids 'assistant vp'
+  'ea to ',                   // "EA to CEO", "EA to CMO" — EA abbreviation
   // Insurance specialty / treaty roles
   'vp specialty',             // "VP Specialty" — insurance specialty division role
   'marketing manager treaty', // "Marketing Manager Treaty" — reinsurance treaty role, not brand
@@ -1250,9 +1267,6 @@ async function apolloFindExec(domain, signalType) {
           'Managing Director'
         ];
 
-    const departments = signalType === 'M&A Activity'
-      ? ['marketing', 'executive']
-      : ['marketing'];
     const seniorities = signalType === 'M&A Activity'
       ? ['c_suite', 'vp', 'owner', 'partner']
       : ['c_suite', 'vp', 'head', 'director', 'owner', 'partner'];
@@ -1316,7 +1330,6 @@ async function apolloFindExec(domain, signalType) {
           console.log(`  [Apollo/exec] ℹ️  No marketing contact at ${domain} — falling back to ${c.title}`);
           break;
         }
-        console.warn(`  [Apollo/exec] ⚠️  Skipping ${c.first_name} ${c.last_name || ''} at ${domain} — title "${c.title}" not a marketing/exec role`);
       }
     }
     if (!p) {
@@ -1459,6 +1472,14 @@ function formatSignalDetails(signal) {
     details = `${signal.company.name} is rebranding` +
       (signal.rebrand?.new_name ? ` to ${signal.rebrand.new_name}` : '') +
       (signal.rebrand?.summary ? `. ${signal.rebrand.summary}` : '');
+  }
+  else if (signal.type === 'IPO') {
+    // For SEC signals, signal_details shows filing facts so brief can show Claude's analysis separately.
+    const filingType = signal.raw_data?.filing_type || 'S-1';
+    const filingDate = signal.raw_data?.filing_date || signal.detected_date || 'Unknown date';
+    details = `${filingType} filed by ${signal.company.name} on ${filingDate}.`;
+    if (signal.raw_data?.cik)               details += ` CIK: ${signal.raw_data.cik}.`;
+    if (signal.raw_data?.ipo_expected_date) details += ` Expected IPO date: ${signal.raw_data.ipo_expected_date}.`;
   }
 
   return details.length > 2000 ? details.substring(0, 1997) + '...' : details;
@@ -1606,10 +1627,14 @@ function formatForAirtable(signal, broadcastContact, emailData = {}) {
                                    ? `⚠️ [Claude enrichment failed — placeholder priority, not a real analysis]\n\n${signal.brief}`
                                    : signal._auto_approved
                                      ? `${signal.brief}\n\n⏱️ Note: This PDL signal was auto-approved (timeout) — not manually reviewed in Telegram.`
-                                     : signal.brief,
+                                     : signal.brief || '(Brief not available — signal may need re-processing)',
       'Contact Approach':      signal.contact_approach,
       'Source URL':            signal.source_url || null,
-      'Status':                (signal._claude_failed || signal._enrichment_failed) ? 'Needs Review' : 'New',
+      'Status':                signal._incomplete_held
+                                 ? 'Incomplete, held'
+                                 : (signal._claude_failed || signal._enrichment_failed || !signal.brief)
+                                   ? 'Needs Review'
+                                   : 'New',
       'Email Verified':        (broadcastContact && typeof broadcastContact === 'object' && broadcastContact.email)
                                  ? getEmailVerifiedStatus(broadcastContact.emailVerification)
                                  : null,
@@ -1618,13 +1643,35 @@ function formatForAirtable(signal, broadcastContact, emailData = {}) {
       // Bespoke flag — set by Claude enrichment. Bespoke contacts require manual outreach, not sequences.
       'Bespoke':               signal.bespoke === true,
       'Bespoke Reason':        signal.bespoke_reason || '',
-      // M&A: always write acquired company name and industry so they're available in HubSpot
-      'Acquired Company':          signal.type === 'M&A Activity'
+      // M&A and PE Acquisition: write acquired company name and industry for HubSpot
+      'Acquired Company':          (signal.type === 'M&A Activity' || signal.type === 'PE Acquisition')
                                      ? (signal.acquired_company || signal.deal?.seller || null)
                                      : null,
-      'Acquired Company Industry': signal.type === 'M&A Activity'
+      'Acquired Company Industry': (signal.type === 'M&A Activity' || signal.type === 'PE Acquisition')
                                      ? (signal.acquired_company_industry || null)
                                      : null,
+      // PE Acquisition-specific fields
+      'Acquirer PE Firm':          signal.type === 'PE Acquisition'
+                                     ? (signal.acquirer_pe_firm || signal.pe_firm || null)
+                                     : null,
+      'Acquisition Date':          signal.type === 'PE Acquisition'
+                                     ? (signal.acquisition_date || signal.deal?.date || null)
+                                     : null,
+
+      // IPO: SEC EDGAR fields — only written for IPO signals
+      'Ticker':            signal.type === 'IPO' ? (signal.raw_data?.ticker            || null) : null,
+      'IPO Expected Date': signal.type === 'IPO' ? (signal.raw_data?.ipo_expected_date || null) : null,
+      'Filing URL':        signal.type === 'IPO' ? (signal.raw_data?.filing_url        || null) : null,
+      'CIK':               signal.type === 'IPO' ? (signal.raw_data?.cik               || null) : null,
+
+      // Competitive Arena-specific fields
+      'CA Trigger':      signal.type === 'Competitive Arena' ? (signal.ca_trigger     || null) : null,
+      'Market Entered':  signal.type === 'Competitive Arena' ? (signal.market_entered  || null) : null,
+      'Market Evidence': signal.type === 'Competitive Arena' ? (signal.market_evidence || null) : null,
+      'Budget Kind':     signal.type === 'Competitive Arena' ? (signal.budget_kind     || null) : null,
+      'Budget Evidence': signal.type === 'Competitive Arena' ? (signal.budget_evidence || null) : null,
+      'Accession Number':signal.type === 'Competitive Arena' ? (signal.raw_data?.accession_no || null) : null,
+      'CA Mode':         signal.type === 'Competitive Arena' ? (signal.ca_mode         || null) : null,
 
       // Claude email generation fields.
       // Pipeline path: populated here when CLAUDE_EMAILS_ENABLED=true and contact is Claude group.
@@ -1676,9 +1723,10 @@ function getSenderEmailForType(signalType) {
   const ZACK    = process.env.ZACK_SENDER_EMAIL    || 'zack@starfishco.com';
   const COLE    = process.env.COLE_SENDER_EMAIL    || 'cole@starfishco.com';
   const ANDREW  = process.env.ANDREW_SENDER_EMAIL  || 'andrew@starfishco.com';
-  if (['Job Change', 'M&A Activity', 'Funding'].includes(signalType)) return DAVID;
+  if (['Job Change', 'M&A Activity', 'Funding', 'PE Acquisition'].includes(signalType)) return DAVID;
   if (['Website Visitor', 'Rebrand'].includes(signalType)) return ZACK;
   if (signalType === 'Brand Strategy Intent') return COLE;   // BSI → Cole (permanent)
+  if (signalType === 'IPO') return ANDREW;                   // IPO → Andrew (fixed, never round-robin)
   return ANDREW; // News/Press → Andrew (permanent)
 }
 
@@ -1694,13 +1742,26 @@ async function generateEmailData(signal, contact) {
   // Store on signal so Step 4.7 auto-push can read it without re-assigning randomly.
   signal.ab_test_group = abGroup;
   if (abGroup !== 'claude') return { abGroup: 'starfish' };
-  const senderEmail  = getSenderEmailForType(signalType);
-  const senderCfg    = SENDER_CONFIGS[senderEmail] || { firstName: '', meetingLink: '' };
-  const senderForGeneration = {
-    name:        senderCfg.firstName,
-    email:       senderEmail,
-    meetingLink: senderCfg.meetingLink || null,
-  };
+
+  // CA signals carry sender and meeting link set by the detector's resolveSender().
+  // All other types look up sender via getSenderEmailForType() + SENDER_CONFIGS.
+  let senderEmail, senderForGeneration;
+  if (signalType === 'Competitive Arena') {
+    senderEmail = signal.sender_email || process.env.COLE_SENDER_EMAIL || 'cole@starfishco.com';
+    senderForGeneration = {
+      name:        'Cole',
+      email:       senderEmail,
+      meetingLink: signal.sender_calendly || signal.sender_meeting_link || null,
+    };
+  } else {
+    senderEmail = getSenderEmailForType(signalType);
+    const senderCfg = SENDER_CONFIGS[senderEmail] || { firstName: '', meetingLink: '' };
+    senderForGeneration = {
+      name:        senderCfg.firstName,
+      email:       senderEmail,
+      meetingLink: senderCfg.meetingLink || null,
+    };
+  }
 
   const emailResult = await generateClaudeEmails(signal, contact, senderForGeneration);
   if (emailResult.success) {
@@ -1894,8 +1955,8 @@ function isContactComplete(signal, contact) {
   // 6. Not bespoke
   if (signal.bespoke === true) return false;
 
-  // 7. M&A signals must have acquired_company or deal.seller
-  if (signal.type === 'M&A Activity') {
+  // 7. M&A and PE Acquisition signals must have acquired_company or deal.seller
+  if (signal.type === 'M&A Activity' || signal.type === 'PE Acquisition') {
     if (!(signal.acquired_company || signal.deal?.seller)) return false;
   }
 
@@ -1904,7 +1965,7 @@ function isContactComplete(signal, contact) {
 
 // --- Main Workflow ---
 
-async function saveToAirtable(deduplicatedSignals) {
+async function saveToAirtable(deduplicatedSignals, secRunLogData = null) {
   const today    = getTodayStamp();
   const todayStr = getTodayString();
 
@@ -1913,13 +1974,138 @@ async function saveToAirtable(deduplicatedSignals) {
     return { totalInserted: 0, claudeEmailsGenerated: 0 };
   }
 
+  // ── Step 4.0: Pre-enrichment hard drops — no API calls needed ────────────────
+  // Drop signals that are definitively non-fit before spending any API credits.
+  // Three hard cases: (a) government/municipal entities by name, (b) signals with
+  // no identifiable company name, (c) companies explicitly under 10 employees.
+  // The 10-50 employee band is left to priority scoring per Zack/Cole's pending decision.
+  // Dead/acquired company name patterns — drop before spending any API credits.
+  // These names signal the entity no longer exists independently.
+  const SUBSIDIARY_PATTERNS = [
+    /,\s*(a|an)\s+.{3,40}\s+(company|subsidiary|business|brand|division)\b/i, // "First Data, a Fiserv Company"
+    /,\s*(a\s+|an\s+)?(division|subsidiary)\s+of\b/i,                         // "X, a Division of Y"
+    /\(acquired\b/i,                                                            // "LSI (acquired by Broadcom)"
+    /\bacquired by\b/i,                                                         // "X acquired by Y"
+    /\bnow\s+part\s+of\b/i,                                                    // "X now part of Y"
+  ];
+  const DEAD_COMPANY_BLOCKLIST = new Set([
+    'first data corporation',
+    'first data',
+    'lsi logic',
+    'lsi corporation',
+  ]);
+
+  const GOVT_NAME_PATTERNS = [
+    /^city of\b/i,            // "City of Austin", "City of New York"
+    /^county of\b/i,          // "County of Los Angeles"
+    /\bcounty\s+government\b/i,
+    /^town of\b/i,            // "Town of Cary"
+    /^village of\b/i,         // "Village of Oak Park"
+    /^state of\b/i,           // "State of California"
+    /^department of\b/i,      // "Department of Health and Human Services"
+    /\bschool district\b/i,   // "Austin Independent School District"
+    /\bfire department\b/i,
+    /\bpolice department\b/i,
+    /\bpublic library\b/i,
+    /\bmunicipa/i,            // "Municipal Authority", "Municipality of X"
+    /\bhousing authority\b/i,
+    /\btransit authority\b/i,
+    /\bwater district\b/i,
+    /\bsanitation district\b/i,
+  ];
+
+  {
+    const beforeGovt = deduplicatedSignals.length;
+    // Splice in-place so the rest of the pipeline sees the updated array.
+    deduplicatedSignals.splice(0, deduplicatedSignals.length,
+      ...deduplicatedSignals.filter(signal => {
+        const name = (signal.company?.name || '').trim();
+        if (!name) {
+          console.log(`[Pre-filter] ⛔ Dropped — no company name (${signal.type || 'unknown type'})`);
+          return false;
+        }
+        if (GOVT_NAME_PATTERNS.some(p => p.test(name))) {
+          console.log(`[Pre-filter] ⛔ ${name} — government/municipal entity, not a Starfish target`);
+          return false;
+        }
+        if (DEAD_COMPANY_BLOCKLIST.has(name.toLowerCase())) {
+          console.log(`[Pre-filter] ⛔ ${name} — known acquired/dead company, not a Starfish target`);
+          return false;
+        }
+        if (SUBSIDIARY_PATTERNS.some(p => p.test(name))) {
+          signal._research_reason = 'Possible subsidiary or acquired entity — verify company is still independent';
+          console.log(`[Pre-filter] ⚠️  ${name} — subsidiary/acquired entity naming pattern → flagged for Research Needed (not dropped)`);
+          // Don't drop: subsidiaries can be live brands with active marketing teams
+        }
+        return true;
+      })
+    );
+    const govtDropped = beforeGovt - deduplicatedSignals.length;
+    if (govtDropped > 0) console.log(`[Pre-filter] Removed ${govtDropped} government/no-company signal(s)`);
+  }
+
   // Per-run Apollo enrichment cache — avoids duplicate API calls for the same company
   const apolloCache = new Map(); // domain/name → enrichment result for this run
+
+  // Returns true when Apollo's returned company name is close enough to what we searched for.
+  // Only applied to name-based lookups (no domain). Prevents "ModernRails" → "Modern on the Rails" mismatches.
+  // Accepts the signal and Apollo org so an industry cross-check can catch near-misses like
+  // "ModernRails" (payments) → "Modern on the Rails" (restaurants).
+  function _apolloNameMatches(searchName, returnedName, signal, org) {
+    if (!returnedName || !returnedName.trim()) return true; // no name returned — can't check
+
+    const normalize = s => s
+      .replace(/([a-z])([A-Z])/g, '$1 $2')           // CamelCase → "Rapid Canvas", "Modern Rails"
+      .replace(/([A-Z]{2,})([A-Z][a-z])/g, '$1 $2')  // "HTMLParser" → "HTML Parser"
+      .replace(/\([^)]*\)/g, ' ')                     // strip "(Nba)", "(Formerly X)", etc.
+      .toLowerCase()
+      .replace(/\b(inc|llc|ltd|corp|co|company|group|holding|holdings|international|technologies|technology|solutions|services|systems|global|corporation|enterprises|partners|associates|consulting)\b\.?/g, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/).filter(t => t.length >= 2);       // ≥2 chars to skip noise like "a", "of"
+
+    const searchTokens   = new Set(normalize(searchName));
+    const returnedTokens = new Set(normalize(returnedName));
+
+    if (searchTokens.size === 0) return true;
+
+    let overlap = 0;
+    for (const t of searchTokens) { if (returnedTokens.has(t)) overlap++; }
+    const matchRate = overlap / searchTokens.size;
+
+    if (matchRate <= 0.5) {
+      console.log(`  [Apollo] ⚠️  Name mismatch: searched "${searchName}" [${[...searchTokens].join(', ')}] → got "${returnedName}" [${[...returnedTokens].join(', ')}] — ${Math.round(matchRate * 100)}% token overlap (threshold >50%) → routing to Research Needed`);
+      return false;
+    }
+
+    // Secondary: industry cross-check against article content.
+    // Even when names look similar, catch clear sector mismatches (e.g. payments ↔ restaurants).
+    if (org?.industry) {
+      const articleText = [
+        signal?.article?.title,
+        signal?.article?.description,
+        signal?.description,
+      ].filter(Boolean).join(' ').toLowerCase();
+
+      const apolloInd   = org.industry.toLowerCase();
+      const isFood      = s => /restaurant|food[^-]|beverage|hospitality|culinary|dining|catering/.test(s);
+      const isTechFin   = s => /tech|software|fintech|payment|finance|bank|saas|cloud|\bai\b|digital|cybersec|insurtech/.test(s);
+
+      if (articleText.length > 30 && isFood(apolloInd) && isTechFin(articleText)) {
+        console.log(`  [Apollo] ⚠️  Industry cross-check: Apollo returned "${org.industry}" but article suggests tech/finance — routing to Research Needed`);
+        return false;
+      }
+    }
+
+    return true;
+  }
 
   // Step 4.1: Apollo company enrichment — fill missing revenue, industry, AND website
   // Runs for any signal missing revenue OR website, so Hunter has a domain to work with later.
   console.log('[Airtable] Running Apollo company enrichment...');
   for (const signal of deduplicatedSignals) {
+    // CA shadow signals are not enrolled — skip enrichment to avoid wasted API calls
+    if (signal.type === 'Competitive Arena' && signal.ca_shadow === true) continue;
+
     // Check KNOWN_DOMAINS first — instant, no API call needed
     if (!signal.company.website) {
       const knownDomain = getKnownDomain(signal.company.name);
@@ -1947,6 +2133,11 @@ async function saveToAirtable(deduplicatedSignals) {
       : `name:${name.toLowerCase().trim()}`;
     if (apolloCache.has(cacheKey)) {
       const org = apolloCache.get(cacheKey);
+      if (org._rejected) {
+        signal._apollo_name_mismatch = true;
+        console.log(`  [Apollo] ⚠️  ${name} — cached name mismatch, skipping enrichment`);
+        continue;
+      }
       if (org.website_url && !signal.company.website) {
         signal.company.website = org.website_url;
       }
@@ -1954,7 +2145,8 @@ async function saveToAirtable(deduplicatedSignals) {
       if (!isNaN(_rev) && _rev > 0 && !signal.company.revenue) {
         signal.company.revenue = _rev;
       }
-      signal.company.industry  = signal.company.industry  || org.industry    || null;
+      signal.company.industry      = signal.company.industry      || org.industry                  || null;
+      signal.company.employee_count = signal.company.employee_count || org.estimated_num_employees   || null;
       if (signal.company.headquarters) {
         signal.company.headquarters.country = signal.company.headquarters.country || org.country || null;
         signal.company.headquarters.state   = signal.company.headquarters.state   || org.state   || null;
@@ -1979,6 +2171,17 @@ async function saveToAirtable(deduplicatedSignals) {
         timeout: 15000
       });
       const org = res.data?.organization || res.data || {};
+
+      // Name mismatch guard — only for name-based lookups (no domain).
+      // If Apollo's returned company name is too different from what we searched, skip all
+      // enrichment and route to Research Needed. Prevents "ModernRails" → "modernontherails.com".
+      if (!website && !_apolloNameMatches(name, org.name, signal, org)) {
+        console.log(`  [Apollo] ⚠️  Name mismatch: searched "${name}", got "${org.name}" — skipping enrichment, routing to Research Needed`);
+        signal._apollo_name_mismatch = true;
+        apolloCache.set(cacheKey, { _rejected: true });
+        continue;
+      }
+
       // Cache the result — keyed by domain when available, otherwise by 'name:<normalized>'.
       // Both are prefixed differently so they can't collide with each other.
       apolloCache.set(cacheKey, org);
@@ -1994,7 +2197,8 @@ async function saveToAirtable(deduplicatedSignals) {
         signal.company.revenue = _rev;
         console.log(`  [Apollo] ✅ ${name} — revenue $${(_rev/1e6).toFixed(0)}M`);
       }
-      signal.company.industry  = signal.company.industry  || org.industry    || null;
+      signal.company.industry       = signal.company.industry       || org.industry                 || null;
+      signal.company.employee_count = signal.company.employee_count || org.estimated_num_employees  || null;
       if (signal.company.headquarters) {
         signal.company.headquarters.country = signal.company.headquarters.country || org.country || null;
         signal.company.headquarters.state   = signal.company.headquarters.state   || org.state   || null;
@@ -2006,6 +2210,199 @@ async function saveToAirtable(deduplicatedSignals) {
     await new Promise(r => setTimeout(r, 400));
   }
 
+  // Step 4.1b: CA revenue floor — drop live CA signals that fall below the floor
+  // after Apollo has filled in real revenue. Shadow signals skip Apollo enrichment so
+  // their revenue is still null here — the floor only applies to live signals.
+  const caRevenueFloor = Number(process.env.CA_REVENUE_FLOOR || 0);
+  if (caRevenueFloor > 0) {
+    const beforeFloor = deduplicatedSignals.length;
+    deduplicatedSignals.splice(0, deduplicatedSignals.length,
+      ...deduplicatedSignals.filter(signal => {
+        const isCA = (signal.type === 'Competitive Arena' || signal.signal_type === 'Competitive Arena');
+        if (!isCA || signal.ca_shadow) return true; // not CA live — keep
+        const revenue = signal.company?.revenue;
+        if (revenue && revenue < caRevenueFloor) {
+          console.log(`[CA Size Control] Dropping ${signal.company.name} — revenue $${(revenue / 1e6).toFixed(0)}M below floor $${(caRevenueFloor / 1e6).toFixed(0)}M`);
+          return false;
+        }
+        return true;
+      })
+    );
+    const dropped = beforeFloor - deduplicatedSignals.length;
+    if (dropped > 0) console.log(`[CA Size Control] Removed ${dropped} CA live signal(s) below revenue floor`);
+  }
+
+  // ── Step 4.1c: Post-enrichment size floor — drop companies under 10 employees ─
+  // Apollo enrichment now fills employee_count. Companies this small almost never
+  // have a dedicated CMO or brand budget. BSI signals bypass this check because
+  // AudienceLab already applies its own size qualifying.
+  // 10–50 employee band: left to existing priority scoring (Zack/Cole to confirm floor).
+  {
+    const beforeSize = deduplicatedSignals.length;
+    deduplicatedSignals.splice(0, deduplicatedSignals.length,
+      ...deduplicatedSignals.filter(signal => {
+        if (signal.type === 'Brand Strategy Intent') return true; // BSI uses its own sizing
+        const headcount = signal.company?.employee_count;
+        if (typeof headcount === 'number' && headcount < 10) {
+          console.log(`[Size Filter] ⛔ ${signal.company.name} — ${headcount} employees, below 10-employee floor`);
+          return false;
+        }
+        return true;
+      })
+    );
+    const sizeDropped = beforeSize - deduplicatedSignals.length;
+    if (sizeDropped > 0) console.log(`[Size Filter] Removed ${sizeDropped} signal(s) under 10-employee floor`);
+  }
+
+  // ── Step 4.1c.5: Post-Apollo non-US filter ────────────────────────────────────
+  // Apollo enrichment fills company.headquarters.country. If it explicitly says non-US,
+  // drop the signal. Only applied to signal types that require a US buyer — cross-border
+  // deal types (M&A, PE Acquisition, IPO) and CA (competitor analysis) are exempt.
+  // BSI signals are exempt because AudienceLab already filters to US website visitors.
+  // Signals with null/unknown country pass through — can't drop what we can't confirm.
+  {
+    const US_HQ_EXEMPT_TYPES = new Set(['M&A Activity', 'PE Acquisition', 'IPO', 'Competitive Arena', 'Brand Strategy Intent']);
+    const US_COUNTRY_VALUES  = new Set(['united states', 'usa', 'us', 'u.s.', 'u.s.a.']);
+    const beforeNonUS = deduplicatedSignals.length;
+    deduplicatedSignals.splice(0, deduplicatedSignals.length,
+      ...deduplicatedSignals.filter(signal => {
+        if (US_HQ_EXEMPT_TYPES.has(signal.type)) return true;
+        const country = (signal.company?.headquarters?.country || '').toLowerCase().trim();
+        if (!country) return true; // unknown — keep (can't confirm non-US)
+        if (US_COUNTRY_VALUES.has(country)) return true;
+        console.log(`[Geo Filter] ⛔ ${signal.company.name} (${signal.type}) — Apollo says country: "${signal.company.headquarters.country}" — dropping non-US company`);
+        return false;
+      })
+    );
+    const nonUSDropped = beforeNonUS - deduplicatedSignals.length;
+    if (nonUSDropped > 0) console.log(`[Geo Filter] Removed ${nonUSDropped} non-US signal(s) after Apollo enrichment`);
+  }
+
+  // ── Step 4.1d: Ad agency flagging — route to Bespoke for manual review ────────
+  // Advertising and PR agencies could be buyers or peers of Starfish.
+  // Flag them for Zack/Cole to decide rather than auto-enrolling.
+  // Once they confirm direction, convert this to a block or explicit allow.
+  const AGENCY_INDUSTRY_TERMS = [
+    'advertising', 'ad agency', 'media agency', 'pr agency',
+    'public relations', 'creative agency', 'digital agency',
+    'marketing agency', 'communications agency', 'brand agency',
+    'media buying', 'programmatic', 'performance marketing agency',
+  ];
+  for (const signal of deduplicatedSignals) {
+    if (signal.bespoke === true) continue; // already marked bespoke
+    const industry = (signal.company?.industry || '').toLowerCase();
+    if (AGENCY_INDUSTRY_TERMS.some(t => industry.includes(t))) {
+      signal.bespoke        = true;
+      signal.bespoke_reason = `Ad Agency — routing decision pending (Zack/Cole)`;
+      console.log(`[Agency Flag] ${signal.company.name} (${signal.company.industry}) → Bespoke (manual review)`);
+    }
+  }
+
+  const suppressedSignals = [];
+
+  // ── Step 4.1f: Post-enrichment same-company dedup ────────────────────────────
+  // Apollo has now filled in domains for most signals. Two signals for the same company
+  // with different signal types (e.g. Funding + Rebrand for RapidCanvas) both survived
+  // the earlier name-based dedup because their keys differed. Now that we have domains,
+  // keep only the highest-priority signal type per company domain.
+  //
+  // Priority: M&A > IPO > BSI > Website Visitor > Funding > Job Change > PE Acquisition
+  //           > News/Press > Competitive Arena > Rebrand
+  //
+  // Bespoke protection: if ANY signal in this run is bespoke for a given company,
+  // ALL signals for that company are kept — bespoke = hand-selected by Zack/Cole
+  // and must never be silently dropped by automated dedup.
+  {
+    const SIGNAL_TYPE_PRIORITY = {
+      'M&A Activity':          1,
+      'IPO':                   2,
+      'Brand Strategy Intent': 3,
+      'Website Visitor':       4,
+      'Funding':               5,
+      'Job Change':            6,
+      'PE Acquisition':        7,
+      'News/Press':            8,
+      'Competitive Arena':     9,
+      'Rebrand':              10,
+    };
+
+    // Collect all bespoke company domains and names so we can protect every signal for them
+    const bespokeDomainsInRun = new Set();
+    const bespokeNamesInRun   = new Set();
+    for (const s of deduplicatedSignals) {
+      if (!s.bespoke) continue;
+      const w = s.company?.website;
+      if (w) {
+        try {
+          bespokeDomainsInRun.add(
+            new URL(w.includes('://') ? w : `https://${w}`).hostname.replace(/^www\./, '').toLowerCase()
+          );
+        } catch { /* ignore malformed URLs */ }
+      }
+      const n = s.company?.name;
+      if (n) bespokeNamesInRun.add(n.toLowerCase().trim());
+    }
+
+    const extractDomainKey = s => {
+      const w = s.company?.website;
+      if (!w) return null;
+      try { return new URL(w.includes('://') ? w : `https://${w}`).hostname.replace(/^www\./, '').toLowerCase(); }
+      catch { return null; }
+    };
+
+    // Name-based fallback key for signals that have no website after enrichment
+    const _normCompanyKey = name =>
+      (name || '').toLowerCase()
+        .replace(/\b(inc|llc|ltd|corp|co|company|group|holding|holdings|international|technologies|technology|solutions|services|systems|global|corporation|enterprises|partners|associates|consulting)\b\.?/g, '')
+        .replace(/[^a-z0-9]/g, '')
+        .trim();
+
+    const getGroupKey = s => {
+      const d = extractDomainKey(s);
+      if (d) return `domain:${d}`;
+      const n = _normCompanyKey(s.company?.name);
+      if (n) return `name:${n}`;
+      return null;
+    };
+
+    const groupWinner = new Map(); // group key → winning signal
+    for (const signal of deduplicatedSignals) {
+      const key = getGroupKey(signal);
+      if (!key) continue;
+      const existing = groupWinner.get(key);
+      if (!existing) { groupWinner.set(key, signal); continue; }
+      const existingRank = SIGNAL_TYPE_PRIORITY[existing.type] ?? 99;
+      const newRank      = SIGNAL_TYPE_PRIORITY[signal.type]   ?? 99;
+      if (newRank < existingRank) groupWinner.set(key, signal);
+    }
+
+    const beforeSameCompany = deduplicatedSignals.length;
+    deduplicatedSignals.splice(0, deduplicatedSignals.length,
+      ...deduplicatedSignals.filter(signal => {
+        const key = getGroupKey(signal);
+        if (!key) return true; // ungroupable — keep
+
+        // Bespoke protection: never auto-drop anything for a bespoke company
+        const domain = extractDomainKey(signal);
+        const nameKey = signal.company?.name?.toLowerCase().trim() || '';
+        if (signal.bespoke || (domain && bespokeDomainsInRun.has(domain)) || bespokeNamesInRun.has(nameKey)) {
+          return true;
+        }
+
+        const winner = groupWinner.get(key);
+        if (winner === signal) return true;
+
+        // Losing signal — save to audit trail instead of silently dropping
+        signal._suppressed_in_favor_of = `${winner?.company?.name || '?'} (${winner?.type})`;
+        suppressedSignals.push(signal);
+        console.log(`[Domain Dedup] ⛔ ${signal.company?.name} (${signal.type}) suppressed — same company as ${winner?.company?.name} (${winner?.type}, higher priority)`);
+        return false;
+      })
+    );
+    const sameCompanyDropped = beforeSameCompany - deduplicatedSignals.length;
+    if (sameCompanyDropped > 0) console.log(`[Domain Dedup] Removed ${sameCompanyDropped} lower-priority signal(s) for same-company group`);
+  }
+
   // Step 4.2: Email enrichment — Apollo → Hunter → Puppeteer
   // Runs up to 5 signals concurrently to reduce wall-clock time at scale.
   // Each signal is its own object — parallel mutation is safe.
@@ -2015,6 +2412,9 @@ async function saveToAirtable(deduplicatedSignals) {
   console.log(`[Airtable] Running email enrichment (Apollo → Hunter → Puppeteer) [concurrency: ${ENRICHMENT_CONCURRENCY}]...`);
 
   async function enrichOneSignal(signal) {
+    // CA shadow signals are saved to Airtable for review only — skip all contact enrichment
+    if ((signal.signal_type || signal.type) === 'Competitive Arena' && signal.ca_shadow === true) return;
+
     console.log(`[Email Enrichment] Starting cascade for: ${signal.company.name} (${signal.type})`);
 
     // ── Brand Strategy Intent: 4-Tier Contact Waterfall ──────────────────────
@@ -2649,6 +3049,66 @@ async function saveToAirtable(deduplicatedSignals) {
     // Apollo signals carry email_status from their enrichment response — use Apollo's own
     // deliverability verdict as Layer 1 (free). PDL/AudienceLab have no status → treat as
     // 'hunter' source (fail-open when Hunter verifier is unavailable).
+
+    // ── Domain check (root domain, not exact) ──────────────────────────────────
+    // Compares root domains (e.g. dlapiper.com = us.dlapiper.com) so subdomains and
+    // country-specific setups don't trigger false rejections.
+    // If the email IS verified but the domain still doesn't match, flag for review rather
+    // than discarding — a real person at a parent company is better than no contact.
+    if (signal.person?.email && signal.company?.website && !isFakeEmail(signal.person.email)) {
+      const _rootDomain = urlOrDomain => {
+        if (!urlOrDomain) return null;
+        try {
+          const host = urlOrDomain.includes('://')
+            ? new URL(urlOrDomain).hostname
+            : urlOrDomain.split('/')[0];
+          const parts = host.replace(/^www\./, '').split('.');
+          // Handle ccTLDs (co.uk, com.au, org.br): if second-to-last is a known 2nd-level label and TLD is 2-char
+          const ccSld = ['co', 'com', 'org', 'net', 'gov', 'edu', 'ac'];
+          if (parts.length >= 3 && ccSld.includes(parts[parts.length - 2]) && parts[parts.length - 1].length === 2) {
+            return parts.slice(-3).join('.');
+          }
+          return parts.slice(-2).join('.');
+        } catch { return null; }
+      };
+      const emailRoot   = _rootDomain(signal.person.email.split('@')[1]);
+      const companyRoot = _rootDomain(signal.company.website);
+      if (emailRoot && companyRoot && emailRoot !== companyRoot) {
+        const alreadyVerified = signal.person.email_status === 'verified' || signal.person.email_status === 'likely';
+        if (alreadyVerified) {
+          // Verified but wrong domain — flag for review, keep the email
+          signal._email_domain_mismatch = true;
+          signal._email_flagged = true;
+          console.log(`  [Email] ⚠️  ${signal.company.name} — domain mismatch (verified): ${signal.person.email} vs ${companyRoot} — flagged for review`);
+        } else {
+          // Unverified + wrong domain — discard
+          console.log(`  [Email] ⛔ ${signal.company.name} — domain mismatch: ${signal.person.email} (${emailRoot}) vs ${companyRoot} — discarded`);
+          signal.person.email = null;
+        }
+      }
+    }
+
+    // ── Name plausibility check ─────────────────────────────────────────────────
+    // Local part of the email must contain the person's first name, last name,
+    // or a recognisable initial+name combo. Handles accents, hyphens, and patterns
+    // like tmatteson (T Matteson), mollie@, hadad@, greens@ — but not craig@ for Daniel Robbins.
+    if (signal.person?.email && signal.person.first_name && signal.person.last_name) {
+      const normStr = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z]/g, '');
+      const first   = normStr(signal.person.first_name);
+      const last    = normStr(signal.person.last_name);
+      const local   = normStr(signal.person.email.split('@')[0]);
+      const fi      = first[0] || '';
+      const nameMatch = !local || !first || !last ||
+                        local.includes(first) ||
+                        local.includes(last)  ||
+                        (fi && local.includes(fi + last)) ||   // tmatteson = T + Matteson
+                        (fi && local.startsWith(fi) && local.includes(last.slice(0, 3))); // t + mat
+      if (!nameMatch) {
+        console.log(`  [Email] ⛔ ${signal.company.name} — name mismatch: local="${signal.person.email.split('@')[0]}" vs "${signal.person.first_name} ${signal.person.last_name}" — discarded`);
+        signal.person.email = null;
+      }
+    }
+
     if (signal.person?.email && !isFakeEmail(signal.person.email)) {
       const emailSource  = signal.person.email_status ? 'apollo' : 'hunter';
       const apolloStatus = signal.person.email_status || null;
@@ -3420,6 +3880,23 @@ async function saveToAirtable(deduplicatedSignals) {
     })));
   }
 
+  // ── Step 4.1e: Incomplete signal marking ─────────────────────────────────────
+  // Runs AFTER enrichOneSignal so that BSI signals that got a domain via the
+  // Puppeteer fallback inside enrichOneSignal are NOT incorrectly flagged here.
+  // Job Change: person is already known — website not required.
+  // IPO / CA / PE Acquisition: use their own metadata — exclude from this check.
+  const NO_DOMAIN_EXEMPT_TYPES = new Set(['Job Change', 'IPO', 'Competitive Arena', 'PE Acquisition']);
+  let incompleteCount = 0;
+  for (const signal of deduplicatedSignals) {
+    if (NO_DOMAIN_EXEMPT_TYPES.has(signal.type)) continue;
+    if (!signal.company?.website) {
+      signal._incomplete_held = true;
+      incompleteCount++;
+      console.log(`[Incomplete] ${signal.company?.name || '(unnamed)'} (${signal.type}) — no website after enrichment, held`);
+    }
+  }
+  if (incompleteCount > 0) console.log(`[Incomplete] ${incompleteCount} signal(s) marked "Incomplete, held"`);
+
   // ── Second pass: universal broadcast contact discovery ────────────────────────
   // All non-BSI signal types now run broadcast contact search via findBroadcastContacts().
   // Job Change: job-changer is fixedContact (always Contact #1, send_day 1).
@@ -3427,7 +3904,7 @@ async function saveToAirtable(deduplicatedSignals) {
   // All others: broadcast at primary company, excluding any contact already found.
   // Results are stored on signal.broadcast_contacts for expandToRecords().
   const broadcastCandidates = deduplicatedSignals.filter(s =>
-    s.type !== 'Brand Strategy Intent' && !s._enrichment_failed
+    s.type !== 'Brand Strategy Intent' && !s._enrichment_failed && !s._incomplete_held
   );
 
   if (broadcastCandidates.length > 0) {
@@ -3681,7 +4158,12 @@ async function saveToAirtable(deduplicatedSignals) {
 
   // Step 4.4: Insert main signals into main base.
   // Capture returned records so we can build the email → Airtable ID map for Step 4.7.
-  const createdMainRecords = mainRecords.length > 0
+  const SKIP_AIRTABLE_WRITE = process.env.SKIP_AIRTABLE_WRITE === 'true';
+  if (SKIP_AIRTABLE_WRITE) {
+    console.log('[Airtable] SKIP_AIRTABLE_WRITE=true — skipping all Airtable writes (dry run)');
+  }
+
+  const createdMainRecords = (!SKIP_AIRTABLE_WRITE && mainRecords.length > 0)
     ? await insertBatches(mainRecords, 'Airtable', batch => airtableClient.createRecords(batch))
     : [];
 
@@ -3696,7 +4178,7 @@ async function saveToAirtable(deduplicatedSignals) {
   }
 
   // Step 4.4b: Insert AudienceLab signals into separate base (if configured)
-  if (alRecords.length > 0 && useAlBase) {
+  if (!SKIP_AIRTABLE_WRITE && alRecords.length > 0 && useAlBase) {
     console.log(`[Airtable/AudienceLab] Inserting ${alRecords.length} records into separate base (${alBaseId})...`);
     await insertBatches(alRecords, 'Airtable/AudienceLab', batch => createRecordsInBase(alBaseId, alTableName, batch));
   }
@@ -3704,6 +4186,26 @@ async function saveToAirtable(deduplicatedSignals) {
   if (failedRecords.length > 0) {
     fs.writeFileSync(`${TMP_DIR}/airtable_failures_${today}.json`, JSON.stringify(failedRecords, null, 2));
     await sendErrorAlert(`Airtable: ${failedRecords.length} records failed to insert. See .tmp/airtable_failures_${today}.json`);
+  }
+
+  // Save suppressed duplicate signals as an audit trail
+  if (suppressedSignals.length > 0 && !SKIP_AIRTABLE_WRITE) {
+    const suppressedRecords = suppressedSignals.map(s => ({
+      fields: {
+        'Company Name':  s.company?.name || '(unknown)',
+        'Signal Type':   s.type || 'Unknown',
+        'Status':        'Suppressed, duplicate',
+        'Brief':         `Suppressed — lower-priority signal for this company. Kept: ${s._suppressed_in_favor_of || 'unknown'}`,
+        'Date Detected': todayStr,
+        'Priority':      s.priority || 'LOW',
+      },
+    }));
+    try {
+      await insertBatches(suppressedRecords, 'Airtable/Suppressed', batch => airtableClient.createRecords(batch));
+      console.log(`[Airtable] Saved ${suppressedRecords.length} suppressed signal(s) as audit trail`);
+    } catch (err) {
+      console.error('[Airtable] Failed to save suppressed signals audit trail:', err.message);
+    }
   }
 
   // Step 4.5: Verify
@@ -3743,6 +4245,10 @@ Status:            ${status}
   if (AUTO_PUSH_TO_HUBSPOT) {
     console.log('\n[HubSpot Auto-Push] Auto-push enabled — pushing signals to HubSpot CRM...');
     for (const signal of deduplicatedSignals) {
+      if ((signal.signal_type || signal.type) === 'Competitive Arena' && signal.ca_shadow === true) {
+        console.log(`[HubSpot Auto-Push] ⏭ Skipping CA shadow signal: ${signal.company?.name || '?'} (shadow mode — no HubSpot push)`);
+        continue;
+      }
       if (signal.bespoke === true) {
         console.log(`[HubSpot Auto-Push] ⏭ Skipping bespoke signal: ${signal.company?.name || '?'}`);
         continue;
@@ -3771,6 +4277,19 @@ Status:            ${status}
       }
     }
     console.log('[HubSpot Auto-Push] Complete.');
+  }
+
+  // Step 4.x: Write SEC run log (non-fatal — includes CA detector counters from this run)
+  if (secRunLogData) {
+    try {
+      await writeSecRunLog(
+        secRunLogData.filingsFetched,
+        secRunLogData.runErrors   || [],
+        secRunLogData.caCounters  || null,
+      );
+    } catch (err) {
+      console.warn(`[SEC Run Log] Failed to write run log: ${err.message}`);
+    }
   }
 
   return { totalInserted, claudeEmailsGenerated };

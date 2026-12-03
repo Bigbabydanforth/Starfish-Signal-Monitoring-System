@@ -184,10 +184,12 @@ async function handleManualContact(req, res) {
     }
   } catch (err) {
     console.error('[POST /api/contacts/add] HubSpot network error:', err.message)
-    return res.status(201).json({
-      success: true,
+    // Return 500 so the UI shows this as a failure, not a success.
+    // The Airtable record was saved — the pipeline cron will retry the HubSpot push.
+    return res.status(500).json({
+      success: false,
       signalId: savedRecord.id,
-      hubspotWarning: 'Contact saved to Airtable but HubSpot push failed. You can push manually from the signal detail page.',
+      error: 'Contact saved to Airtable but HubSpot push failed (network error). The pipeline will retry it automatically — or push manually from the signal detail page.',
     })
   }
 
@@ -200,10 +202,12 @@ async function handleManualContact(req, res) {
   if (!hubspotRes.ok) {
     const body = await hubspotRes.json().catch(() => ({}))
     console.error('[POST /api/contacts/add] HubSpot error:', hubspotRes.status, body)
-    return res.status(201).json({
-      success: true,
+    // Return 500 so the UI shows this as a failure, not a success.
+    // The Airtable record was saved — the pipeline cron will retry the HubSpot push.
+    return res.status(500).json({
+      success: false,
       signalId: savedRecord.id,
-      hubspotWarning: `Contact saved to Airtable but HubSpot push failed: ${body.message || hubspotRes.status}. You can push manually from the signal detail page.`,
+      error: `Contact saved to Airtable but HubSpot push failed: ${body.message || hubspotRes.status}. The pipeline will retry it automatically — or push manually from the signal detail page.`,
     })
   }
 
@@ -215,8 +219,9 @@ async function handleManualContact(req, res) {
     console.error('[POST /api/contacts/add] Failed to mark hubspot_pushed in Airtable:', err.message)
   )
 
+  const portalId = process.env.HUBSPOT_PORTAL_ID || '51558018'
   const hubspotContactUrl = contactId
-    ? `https://app.hubspot.com/contacts/51558018/contact/${contactId}`
+    ? `https://app.hubspot.com/contacts/${portalId}/contact/${contactId}`
     : null
 
   console.log(`[POST /api/contacts/add] Complete: ${email} → Airtable (${savedRecord.id}) + HubSpot (${contactId}) [${action}]`)

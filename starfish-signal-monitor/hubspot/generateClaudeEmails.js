@@ -56,7 +56,7 @@ Structure and cadence (fixed unless the Signal Block overrides)
   Touch 10 — Day 119 reconnect: one direct line ("Is it time?"). Restate the diagnostic one final time. This is the last touch — keep it short and leave on a warm note.
 
 Voice and style (fixed)
-- Warm, direct, first-person, concise. Each email is one idea and one ask, roughly 60–120 words. Touches 8–10 (the quarterly reconnects) run shorter, roughly 40–70 words — brief check-ins, not pitches.
+- Warm, direct, first-person, concise. Each email is one idea and one ask. HARD LIMIT: 60–120 words maximum per email body. Touches 8–10 (the quarterly reconnects) HARD LIMIT: 40–70 words maximum — brief check-ins, not pitches. Count the words before finalising each email. If any body exceeds its limit, cut it down. No exceptions.
 - No em dashes. Use commas or periods.
 - Name Starfish once, where it lands naturally (often Touch 1). When you cite AI tools, name ChatGPT and Claude specifically — never "AI tools" generically when you can be specific.
 - Lead with the prospect's world, not with Starfish. The first sentence of every email must be about THEM — their situation, their moment, what just happened — not about Starfish, not about you, not about the offer. The email should feel like it was written by someone who just finished reading about this company and had one thing they needed to say.
@@ -122,6 +122,13 @@ Each email body must be plain text with one exception: meeting links must be wri
     console.log(`[Email Gen] MASTER_PROMPT estimated tokens: ${estimatedTokens} — cache breakpoint active ✓`);
   }
 }
+
+// Shared word-count limits referenced by Signal Blocks that need to override or
+// reinforce the master prompt's cadence rules.
+const CLAUDE_EMAIL_LIMITS = {
+  standard:  '60-120 words per email body',
+  reconnect: '40-70 words for Touches 8-10 (quarterly reconnects)',
+};
 
 // ── PART 2: SIGNAL BLOCKS ────────────────────────────────────────────────────
 // Each key maps a signal_type string to its Section 2 block from the briefs document
@@ -263,6 +270,95 @@ OUTPUT FOR THIS SIGNAL TYPE: Provide keys email_1 through email_9 only — omit 
 CRITICAL: Do NOT mention website visits, monitoring, tracking, research signals, intent data, or digital footprints in any email. Write as if you are proactively reaching out based on your knowledge of the industry — nothing more.
 `,
 
+  'IPO': `
+== IPO SIGNAL BLOCK ==
+
+This company is going public. They have filed an S-1 or announced their initial public offering.
+
+Why this matters for Starfish:
+Companies preparing for an IPO need to sharpen their brand story. Investors, analysts, and the press will scrutinize everything — positioning, messaging, visual identity. This is a high-stakes, time-sensitive window. Starfish helps companies look and sound like a public company before the bell rings.
+
+Proof point approach:
+Lead with Starfish's experience with growth-stage companies, rebrands ahead of major milestones, and investor-facing communications. If a relevant proof client exists in the data, use it.
+
+Email tone:
+Urgent but not pushy. Acknowledge the milestone (IPO) directly and frame Starfish's work as reducing one major uncertainty during a chaotic time. Short, confident, no fluff.
+
+Sender:
+Always Andrew. Use Andrew's Calendly link for the meeting CTA.
+
+Signal fields available:
+- company_name
+- ticker (if listed)
+- ipo_expected_date (if available — use it to create urgency)
+- company_website
+- proof_clients (use the most relevant one)
+
+Do not mention stock price or financial performance targets. Do not give investment advice. Keep the IPO acknowledgment factual and brief.
+`,
+
+  'Competitive Arena': `
+== COMPETITIVE ARENA SIGNAL BLOCK ==
+
+This company has disclosed a move into a new market segment or signalled increased marketing investment — detected via an annual or quarterly filing. Do NOT reference SEC filings, EDGAR, 10-K, 10-Q, or any regulatory language in the emails. Write as though you followed the company's public business announcements.
+
+Signal trigger (one of three):
+- Market Entry: the company is entering a new market or category this year. Use market_entered for the specific segment and market_evidence for supporting detail if provided.
+- Budget Signal: the company has signalled a specific marketing budget increase or named initiative. Use budget_evidence for detail if provided.
+- Market Entry + Budget Signal: both signals fired. Combine the angles — entering a new market with visible marketing investment is a rare, specific moment.
+
+Why this matters for Starfish:
+When a company enters a new market or ramps up marketing spend, brand differentiation becomes urgent. They need to stand out to customers, talent, partners, and media in a space where they may have little brand equity. Starfish helps companies build that positioning fast.
+
+Proof point approach:
+Use the most relevant proof client from proof_clients. Where possible, match it to the market the company is entering, not their existing category.
+
+Email arc:
+Touch 1 — Open on the specific market move or budget signal. Name what is now at stake: entering a new segment without a clear brand position means the market assigns one for them. Keep the stakes specific to this company's move.
+Touch 2-7 — Follow the master prompt arc. Apply it to competitive positioning, brand clarity at market entry, and the risk of being undifferentiated at the moment of entry.
+Touches 8-10 — Standard quarterly reconnect structure from the master prompt.
+
+Word count: ${CLAUDE_EMAIL_LIMITS.standard}. Touches 8-10: ${CLAUDE_EMAIL_LIMITS.reconnect}.
+
+Sender:
+Always Cole. Use Cole's meeting link from PROSPECT DATA — it is already provided.
+
+Do not use em dashes. Use commas or periods instead.
+`,
+
+  'PE Acquisition': `
+== PE ACQUISITION SIGNAL BLOCK ==
+
+A private equity firm has acquired this company. The acquired company is entering a new ownership phase — often with a mandate to grow, professionalize, and expand. PE-backed companies under new ownership frequently invest in brand, repositioning, and marketing infrastructure in the first 90 days.
+
+Why this matters for Starfish:
+New PE ownership creates a brief window where brand and marketing decisions get reset. The acquired company needs to quickly signal credibility, growth momentum, and category leadership to customers, employees, and future acquisition targets. Starfish helps PE-backed companies make that transition fast.
+
+Proof point approach:
+CRITICAL: Use the acquired company's industry — NOT the PE firm's industry — to select the most relevant proof client. The acquired company is the brand that needs work. The proof client should come from the same industry as the acquired company.
+
+Fields to use for proof client selection:
+- acquired_company_industry: use this field to call getProofClients()
+- Do NOT use the PE firm's name or industry for proof client matching
+
+Additional signal fields available:
+- acquired_company: name of the company that was acquired
+- acquirer_pe_firm: name of the PE firm (mention briefly in email, not the focus)
+- acquisition_date: date of acquisition (if available — use to create urgency)
+- company_name: this is the acquired company's name (same as acquired_company)
+- company_website: the acquired company's website
+- proof_clients: already resolved from acquired_company_industry — use the top result
+
+Email angle:
+Open by acknowledging the acquisition (brief, one line). Then pivot immediately to what this means for the acquired company's brand. Close with a specific, time-bound ask.
+
+Sender:
+Always David. Use David's Calendly link for the meeting CTA.
+
+Email tone:
+Warm, knowledgeable, peer-level. Show Starfish understands the PE dynamic without sounding like you've researched them. Confident, not salesy.
+`,
+
   'Brand Strategy Intent': `
 2.6 — Brand Strategy Intent
 
@@ -315,6 +411,12 @@ function getSignalBlock(signalType) {
     'website_visitor':         SIGNAL_BLOCKS['Website Visitor'],
     'Brand Strategy Intent':   SIGNAL_BLOCKS['Brand Strategy Intent'],
     'brand_strategy_intent':   SIGNAL_BLOCKS['Brand Strategy Intent'],
+    'Competitive Arena':       SIGNAL_BLOCKS['Competitive Arena'],
+    'competitive_arena':       SIGNAL_BLOCKS['Competitive Arena'],
+    'IPO':                     SIGNAL_BLOCKS['IPO'],
+    'ipo':                     SIGNAL_BLOCKS['IPO'],
+    'PE Acquisition':          SIGNAL_BLOCKS['PE Acquisition'],
+    'pe_acquisition':          SIGNAL_BLOCKS['PE Acquisition'],
   };
 
   return lookup[normalised] || null;
@@ -672,4 +774,74 @@ async function generateClaudeEmails(signal, contact, sender = null) {
   return { success: true, emails, touchCount, cacheStats };
 }
 
-export { generateClaudeEmails, getSignalBlock, assembleProspectData };
+// Generates ONLY the specified missing email touches (e.g. [8, 9, 10]).
+// Used by the OOO flow when a Claude contact is missing some emails.
+// contact: { firstName, company }
+// missingNums: e.g. [8, 9, 10]
+// signalType: HubSpot signal_data value OR display name (falls back to Job Change)
+async function generateMissingEmails(contact, missingNums, signalType) {
+  if (!missingNums || missingNums.length === 0) return { success: true, emails: {} };
+
+  const companyName = String(contact.company || 'the company').trim();
+  const firstName   = String(contact.firstName || 'there').trim();
+  const signalBlock = getSignalBlock(signalType || '') || SIGNAL_BLOCKS['Job Change'];
+
+  const keyPairs = missingNums.flatMap((n) => [
+    `  "email_${n}_subject": "subject line for touch ${n}"`,
+    `  "email_${n}_body": "full body text for touch ${n}"`,
+  ]);
+
+  const prospectData = `PROSPECT DATA:
+Contact first name: ${firstName}
+Company: ${companyName}
+
+OUTPUT FORMAT OVERRIDE — CRITICAL:
+Generate ONLY touches: ${missingNums.join(', ')}.
+Return ONLY valid JSON with exactly these keys — no other touches, no preamble, no explanation:
+{
+${keyPairs.join(',\n')}
+}`;
+
+  let rawText;
+  try {
+    const response = await anthropic.messages.create({
+      model:      'claude-sonnet-4-6',
+      max_tokens: 2000,
+      system: [
+        { type: 'text', text: MASTER_PROMPT.trim(), cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: signalBlock.trim(),   cache_control: { type: 'ephemeral' } },
+      ],
+      messages: [{ role: 'user', content: prospectData.trim() }],
+    });
+    rawText = response.content[0]?.text;
+    if (!rawText) return { success: false, error: 'Claude returned empty response' };
+  } catch (err) {
+    return { success: false, error: `Claude API error: ${err.message}` };
+  }
+
+  let emails;
+  try {
+    const stripped = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+    const jsonStart = stripped.indexOf('{');
+    const clean = jsonStart > 0 ? stripped.slice(jsonStart) : stripped;
+    emails = JSON.parse(clean);
+  } catch (_) {
+    return { success: false, error: 'Failed to parse Claude JSON response' };
+  }
+
+  const requiredKeys = missingNums.flatMap((n) => [`email_${n}_subject`, `email_${n}_body`]);
+  const missingKeys  = requiredKeys.filter((k) => !emails[k] || typeof emails[k] !== 'string' || emails[k].trim().length < 5);
+  if (missingKeys.length) return { success: false, error: `Missing keys in response: ${missingKeys.join(', ')}` };
+
+  // Keep only the requested keys; apply sign-off guard
+  const result = {};
+  const SIGN_OFF_GUARD = /(\nBest,[ \t]*\n)(\s*[A-Z][a-z]+\s*)$/;
+  for (const k of requiredKeys) {
+    result[k] = k.endsWith('_body') ? emails[k].replace(SIGN_OFF_GUARD, '\nBest,') : emails[k];
+  }
+
+  console.log(`[Email Gen] Generated missing touches ${missingNums.join(',')} for ${companyName}`);
+  return { success: true, emails: result };
+}
+
+export { generateClaudeEmails, getSignalBlock, assembleProspectData, generateMissingEmails };

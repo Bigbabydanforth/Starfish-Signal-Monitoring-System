@@ -1012,14 +1012,14 @@ export default function SignalDetail() {
                   )}
                 </div>
 
-                {[1, 2, 3, 4, 5, 6, 7].map(touchNum => {
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(touchNum => {
                   const body = signal[`email_${touchNum}_body`]
                   if (!body) return null
                   return (
                     <EmailTouchAccordion
                       key={touchNum}
                       touchNum={touchNum}
-                      subject={touchNum === 1 ? signal.email_1_subject : null}
+                      subject={signal[`email_${touchNum}_subject`] || null}
                       body={body}
                     />
                   )

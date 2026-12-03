@@ -37,8 +37,8 @@ import { getProofClients }    from '../data/proof_clients.js';
 import { generateClaudeEmails } from './generateClaudeEmails.js';
 import { getSequenceRoute, getSenderConfig } from './sequenceRouting.js';
 import { updateRecords }      from '../execution/utils/airtable_client.js';
+import { addToEnrollmentQueue } from './enrollmentQueue.js';
 
-const HUBSPOT_TOKEN    = process.env.HUBSPOT_PRIVATE_APP_TOKEN;
 const HUBSPOT_BASE_URL = 'https://api.hubapi.com';
 
 // ── Signal type → HubSpot enum value ─────────────────────────────────────────
@@ -99,6 +99,22 @@ function substituteTokens(text, { contactFirstName, contactCompany, meetingLink,
     .replace(/\nBest,[ \t]*\n\s*[A-Z][a-z]+\s*$/, '\nBest,');
 }
 
+// ── Revenue parser ────────────────────────────────────────────────────────────
+// Handles numeric values AND string formats like "$5M", "$1.2B", "500,000".
+// Returns a rounded integer or null — never NaN.
+function parseRevenue(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') return isNaN(value) ? null : Math.round(value);
+  const str = String(value).replace(/[$,\s]/g, '');
+  const match = str.match(/^([\d.]+)\s*([kmb])?$/i);
+  if (!match) return null;
+  const multipliers = { k: 1e3, m: 1e6, b: 1e9 };
+  const num = parseFloat(match[1]);
+  const mult = multipliers[(match[2] || '').toLowerCase()] || 1;
+  const result = Math.round(num * mult);
+  return isNaN(result) ? null : result;
+}
+
 // ── A/B group assignment ──────────────────────────────────────────────────────
 // Default:  25% Claude / 75% Starfish.
 // BSI:      50% Claude / 50% Starfish (higher personalisation budget for intent signals).
@@ -112,12 +128,13 @@ export function assignAbGroup(isBespoke, signalType = '') {
 
 // ── Centralized Axios wrapper ─────────────────────────────────────────────────
 async function hubspotRequest(method, endpoint, data = null) {
-  if (!HUBSPOT_TOKEN) throw new Error('HUBSPOT_PRIVATE_APP_TOKEN is not set');
+  const token = process.env.HUBSPOT_PRIVATE_APP_TOKEN;
+  if (!token) throw new Error('HUBSPOT_PRIVATE_APP_TOKEN is not set');
   const config = {
     method,
     url: `${HUBSPOT_BASE_URL}${endpoint}`,
     headers: {
-      Authorization:  `Bearer ${HUBSPOT_TOKEN}`,
+      Authorization:  `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
     timeout: 15000,
@@ -243,7 +260,6 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
   const missing = [];
   if (!contact?.email)  missing.push('contact.email');
   if (!companyName)     missing.push('company name');
-  if (!HUBSPOT_TOKEN)   missing.push('HUBSPOT_PRIVATE_APP_TOKEN');
 
   if (missing.length > 0) {
     console.log(`  [HubSpot Push] ✗ Missing required fields: ${missing.join(', ')} — aborting`);
@@ -251,22 +267,46 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
   }
 
   const signalType = signal.signal_type || signal.type || '';
-  const industry   = signal.industry    || signal.company?.industry || '';
+  // For PE Acquisition, proof clients must come from the acquired company's industry,
+  // never the PE firm's industry. Fall back to the standard industry fields for all other types.
+  const industry   = (signalType === 'PE Acquisition' ? signal.acquired_company_industry : null)
+                     || signal.industry
+                     || signal.company?.industry
+                     || '';
   const { firstname, lastname } = parseContactName(contact.name);
   const linkedinUrl = contact.linkedin_url || contact.linkedin || '';
 
   // ── Step 2: A/B group assignment + Claude email generation ─────────────────
-  // Use contact.abGroup when explicitly set (e.g. from dashboard or test scripts).
-  // Otherwise assign randomly: 75% starfish / 25% claude.
-  let abGroup     = (contact.abGroup === 'starfish' || contact.abGroup === 'claude')
+  // Priority: 1) contact.abGroup (explicit override from dashboard/tests)
+  //           2) signal.ab_test_group (already assigned for this company this run)
+  //           3) assignAbGroup() random roll (first contact for this signal)
+  // This ensures all broadcast contacts for the same company get the same A/B group.
+  let abGroup = (contact.abGroup === 'starfish' || contact.abGroup === 'claude')
     ? contact.abGroup
+    : (signal.ab_test_group === 'starfish' || signal.ab_test_group === 'claude')
+    ? signal.ab_test_group
     : assignAbGroup(signal.bespoke === true, signalType);
   let claudeEmails = null;
 
   // Resolve the sender route BEFORE email generation so we know the sender's
   // name and meeting link to pre-fill into the generated emails.
   const route = getSequenceRoute(signalType, abGroup);
-  const senderConfig = getSenderConfig(route?.ownerEmail || '');
+
+  // CA signals carry pre-resolved sender fields from the detector (via CA_SENDER_MODE).
+  // The routing table intentionally has ownerEmail=null for CA — use signal fields instead.
+  const effectiveOwnerEmail = (signalType === 'Competitive Arena' && signal.sender_email)
+    ? signal.sender_email
+    : (route?.ownerEmail || '');
+  const effectiveOwnerId = (signalType === 'Competitive Arena' && signal.sender_owner_id)
+    ? signal.sender_owner_id
+    : (route?.ownerId || null);
+  const effectiveMeetingLink = (signalType === 'Competitive Arena' && signal.sender_calendly)
+    ? signal.sender_calendly
+    : null;
+
+  const senderConfig = getSenderConfig(effectiveOwnerEmail);
+  // For CA signals, meeting link comes from the signal; for all others, from SENDER_CONFIGS.
+  const resolvedMeetingLink = effectiveMeetingLink || senderConfig.meetingLink || null;
 
   if (abGroup === 'claude') {
     // Short-circuit: if emails are already pre-generated on the signal (backlog push path),
@@ -281,7 +321,7 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
       const tokenVars = {
         contactFirstName: firstname,
         contactCompany:   companyName,
-        meetingLink:      senderConfig.meetingLink,
+        meetingLink:      resolvedMeetingLink,
         targetCo:         signal.acquired_company || signal.deal?.seller || null,
         sector:           industry,
       };
@@ -311,8 +351,8 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
     } else {
       const senderForGeneration = {
         name:        senderConfig.firstName,
-        email:       route?.ownerEmail || '',
-        meetingLink: senderConfig.meetingLink || null,
+        email:       effectiveOwnerEmail,
+        meetingLink: resolvedMeetingLink,
       };
       const emailResult = await generateClaudeEmails(signal, contact, senderForGeneration);
       if (emailResult.success) {
@@ -321,7 +361,7 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
         const tokenVars = {
           contactFirstName: firstname,
           contactCompany:   companyName,
-          meetingLink:      senderConfig.meetingLink,
+          meetingLink:      resolvedMeetingLink,
           targetCo:         signal.acquired_company || signal.deal?.seller || null,
           sector:           industry,
         };
@@ -430,11 +470,13 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
         email_10_body:    claudeEmails.email_10_body,
       } : {}),
       claude_generated:    'true',
-      claude_generated_at: new Date().toISOString(),
+      // Preserve the original generation timestamp when using pre-generated emails.
+      // Only fall back to now() when no timestamp was recorded (e.g. very old records).
+      claude_generated_at: signal.claude_generated_at || new Date().toISOString(),
     } : {}),
 
-    // M&A-specific: acquired company name + industry
-    ...(signalType === 'M&A Activity' && {
+    // M&A and PE Acquisition: acquired company name + industry
+    ...((signalType === 'M&A Activity' || signalType === 'PE Acquisition') && {
       acquired_company:           signal.acquired_company || signal.deal?.seller || null,
       acquired_company_industry:  signal.acquired_company_industry || null,
     }),
@@ -443,9 +485,10 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
   const companyProperties = {
     name:    companyName,
     website: signal.company_website || signal.company?.website || '',
-    ...(signal.company_revenue || signal.company?.revenue
-      ? { annualrevenue: String(Math.round(signal.company_revenue || signal.company.revenue)) }
-      : {}),
+    ...((() => {
+      const rev = parseRevenue(signal.company_revenue ?? signal.company?.revenue);
+      return rev !== null ? { annualrevenue: String(rev) } : {};
+    })()),
     ...(signal.employee_count || signal.company?.employee_count
       ? { numberofemployees: String(signal.employee_count || signal.company.employee_count) }
       : {}),
@@ -482,15 +525,24 @@ export async function pushSignalToHubSpot(signal, contact, airtableRecordId = nu
     }
 
     // Step 5: Stage for enrollment queue.
-    // Prompts 31/32 build the actual queue processor that reads these staged contacts
-    // and enrolls them in the correct HubSpot sequence.
-    // For now: log intent — enrollment happens asynchronously.
+    // addToEnrollmentQueue writes a Pending row to Airtable. processEnrollmentQueue
+    // (run daily via cron in main.js) reads those rows, runs the gate check, and sets
+    // signal_enroll_status = 'ready' — which triggers the HubSpot workflow enrollment.
     if (route?.sequenceId) {
-      // TODO (Prompt 31): replace this log with actual queue insertion
-      // e.g. await addToEnrollmentQueue({ contactId, email: contact.email, route, abGroup });
-      console.log(`  [HubSpot Push] Staged for enrollment: ${contact.email} → seq ${route.sequenceId} via ${route.ownerEmail} [${abGroup}]`);
+      const queueResult = await addToEnrollmentQueue({
+        contactEmail:     contact.email,
+        hubspotContactId: contactId,
+        signalType,
+        abGroup,
+        companyName,
+      });
+      if (queueResult.success) {
+        console.log(`  [HubSpot Push] Queued for enrollment: ${contact.email} → seq ${route.sequenceId} via ${effectiveOwnerEmail} [${abGroup}]`);
+      } else {
+        console.warn(`  [HubSpot Push] ⚠️  Queue failed for ${contact.email}: ${queueResult.error}`);
+      }
     } else {
-      console.log(`  [HubSpot Push] ⚠️  No sequence ID for ${signalType}/${abGroup} — enrollment skipped until sequences are live`);
+      console.log(`  [HubSpot Push] ⚠️  No sequence ID for ${signalType}/${abGroup} — enrollment skipped`);
     }
 
     // Step 6: Airtable backfill — write Claude email fields back to the Airtable record.

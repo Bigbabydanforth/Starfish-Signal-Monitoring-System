@@ -222,9 +222,7 @@ const FAKE_EMAIL_PATTERNS = [
   /^email@/i,
   /^email_not_unlocked@/i,  // Apollo placeholder when email exists but is paywalled
   /^admin@/i,
-  // FLast@ regex removed — it caused false positives on legitimate emails
-  // like JSmith@company.com or MJones@company.com. Other patterns already
-  // catch true placeholders (john.doe@, firstname.lastname@, etc.).
+  /^[a-z]last@/i,           // FLast@, JLast@ etc. — unfilled {Initial}Last email templates
 ];
 
 // Generic inbox prefixes that are never a real person's email

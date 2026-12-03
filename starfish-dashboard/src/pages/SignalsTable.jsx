@@ -136,7 +136,7 @@ export default function SignalsTable() {
       {!loading && !error && <StatsBar signals={signals} />}
 
       {/* Filter Bar */}
-      {!loading && !error && (
+      {!loading && (
         <FilterBar onFilterChange={setFilters} />
       )}
 

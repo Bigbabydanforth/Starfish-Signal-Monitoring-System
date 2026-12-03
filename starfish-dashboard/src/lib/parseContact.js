@@ -14,7 +14,7 @@ export function parseContactInfo(raw) {
   let name = null, title = null, email = null, linkedin = null
 
   for (const line of lines) {
-    if (!email && /@.+\..+/.test(line)) {
+    if (!email && /[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}/.test(line)) {
       const m = line.match(/[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}/)
       if (m) { email = m[0]; continue }
     }

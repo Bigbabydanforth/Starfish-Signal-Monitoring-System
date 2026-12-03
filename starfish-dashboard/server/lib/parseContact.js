@@ -35,10 +35,13 @@ export function parseContactInfo(contactInfo) {
       continue
     }
     if (!name && !line.startsWith('⚠️') && !line.startsWith('Website:')) {
-      name = line; continue
+      // Strip any "Name: " or "Contact: " label the pipeline may have prepended
+      name = line.replace(/^(name|contact|person)\s*:\s*/i, '').trim() || null
+      if (name) continue
     }
     if (name && !title && !line.startsWith('Website:') && !line.startsWith('http') && !line.includes('@')) {
-      title = line
+      // Strip any "Title: " or "Job Title: " label
+      title = line.replace(/^(title|job\s*title|position|role)\s*:\s*/i, '').trim() || null
     }
   }
 

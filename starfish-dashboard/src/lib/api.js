@@ -2,6 +2,7 @@
 // All signal reads, status updates, and HubSpot pushes go through here
 
 import axios from 'axios'
+import { supabase } from './supabase.js'
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || 'http://localhost:4000',
@@ -11,6 +12,16 @@ const api = axios.create({
     // which our CORS whitelist will block, preventing CSRF attacks.
     'X-Requested-With': 'XMLHttpRequest',
   },
+})
+
+// Attach the Supabase JWT to every request so the backend can verify the session.
+// getSession() reads from memory/localStorage — no network round-trip.
+api.interceptors.request.use(async (config) => {
+  const { data: { session } } = await supabase.getSession()
+  if (session?.access_token) {
+    config.headers.Authorization = `Bearer ${session.access_token}`
+  }
+  return config
 })
 
 // If the backend returns 401, the session has expired or is invalid.
