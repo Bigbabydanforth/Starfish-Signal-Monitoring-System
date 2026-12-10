@@ -1650,13 +1650,7 @@ function formatForAirtable(signal, broadcastContact, emailData = {}) {
       'Acquired Company Industry': (signal.type === 'M&A Activity' || signal.type === 'PE Acquisition')
                                      ? (signal.acquired_company_industry || null)
                                      : null,
-      // PE Acquisition-specific fields
-      'Acquirer PE Firm':          signal.type === 'PE Acquisition'
-                                     ? (signal.acquirer_pe_firm || signal.pe_firm || null)
-                                     : null,
-      'Acquisition Date':          signal.type === 'PE Acquisition'
-                                     ? (signal.acquisition_date || signal.deal?.date || null)
-                                     : null,
+      // PE Acquisition-specific fields (Acquirer PE Firm / Acquisition Date omitted — fields not yet in Airtable)
 
       // IPO: SEC EDGAR fields — only written for IPO signals
       'Ticker':            signal.type === 'IPO' ? (signal.raw_data?.ticker            || null) : null,
@@ -1934,7 +1928,7 @@ function extractHubSpotContacts(signal) {
 // Bespoke signals are always excluded — no exceptions.
 function isContactComplete(signal, contact) {
   // 1. Email: exists, contains @, not fake
-  if (!contact.email || !contact.email.includes('@') || isFakeEmail(contact.email)) return false;
+  if (!contact.email || typeof contact.email !== 'string' || !contact.email.includes('@') || isFakeEmail(contact.email)) return false;
 
   // 2. First name parseable from contact.name, not single character
   const firstName = (contact.name || '').trim().split(/\s+/)[0] || '';
