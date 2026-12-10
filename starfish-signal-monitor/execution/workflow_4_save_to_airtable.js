@@ -1658,14 +1658,7 @@ function formatForAirtable(signal, broadcastContact, emailData = {}) {
       'Filing URL':        signal.type === 'IPO' ? (signal.raw_data?.filing_url        || null) : null,
       'CIK':               signal.type === 'IPO' ? (signal.raw_data?.cik               || null) : null,
 
-      // Competitive Arena-specific fields
-      'CA Trigger':      signal.type === 'Competitive Arena' ? (signal.ca_trigger     || null) : null,
-      'Market Entered':  signal.type === 'Competitive Arena' ? (signal.market_entered  || null) : null,
-      'Market Evidence': signal.type === 'Competitive Arena' ? (signal.market_evidence || null) : null,
-      'Budget Kind':     signal.type === 'Competitive Arena' ? (signal.budget_kind     || null) : null,
-      'Budget Evidence': signal.type === 'Competitive Arena' ? (signal.budget_evidence || null) : null,
-      'Accession Number':signal.type === 'Competitive Arena' ? (signal.raw_data?.accession_no || null) : null,
-      'CA Mode':         signal.type === 'Competitive Arena' ? (signal.ca_mode         || null) : null,
+      // Competitive Arena-specific fields omitted — columns not yet in Airtable
 
       // Claude email generation fields.
       // Pipeline path: populated here when CLAUDE_EMAILS_ENABLED=true and contact is Claude group.
