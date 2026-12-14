@@ -31,14 +31,29 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 )
 
-// If the backend returns 401, the session has expired or is invalid.
-// Redirect to /login silently — don't show an error, just ask them to log in again.
+// If the backend returns 401, attempt a session refresh and retry once.
+// Only sign out and redirect to /login if the refresh itself fails.
+// This prevents an infinite loop where the login page bounces the user back
+// because the session still exists in localStorage.
 api.interceptors.response.use(
   response => response,
-  error => {
-    if (error.response?.status === 401) {
+  async (error) => {
+    const originalRequest = error.config
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      originalRequest._retry = true
+      try {
+        const { data: { session }, error: refreshError } = await supabase.auth.refreshSession()
+        if (!refreshError && session?.access_token) {
+          originalRequest.headers.Authorization = `Bearer ${session.access_token}`
+          return api(originalRequest)
+        }
+      } catch {
+        // refresh threw — fall through to sign out
+      }
+      // Refresh failed — clear the stale session so the login page doesn't bounce back
+      await supabase.auth.signOut()
       window.location.href = '/login'
-      return new Promise(() => {}) // suspend the rejected promise so callers don't also show an error
+      return new Promise(() => {})
     }
     return Promise.reject(error)
   }
