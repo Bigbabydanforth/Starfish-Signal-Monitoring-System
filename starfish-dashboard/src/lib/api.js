@@ -16,13 +16,20 @@ const api = axios.create({
 
 // Attach the Supabase JWT to every request so the backend can verify the session.
 // getSession() reads from memory/localStorage — no network round-trip.
-api.interceptors.request.use(async (config) => {
-  const { data: { session } } = await supabase.getSession()
-  if (session?.access_token) {
-    config.headers.Authorization = `Bearer ${session.access_token}`
-  }
-  return config
-})
+api.interceptors.request.use(
+  async (config) => {
+    try {
+      const { data: { session } } = await supabase.getSession()
+      if (session?.access_token) {
+        config.headers.Authorization = `Bearer ${session.access_token}`
+      }
+    } catch {
+      // Session unavailable — request proceeds without auth and backend will return 401
+    }
+    return config
+  },
+  (error) => Promise.reject(error)
+)
 
 // If the backend returns 401, the session has expired or is invalid.
 // Redirect to /login silently — don't show an error, just ask them to log in again.
